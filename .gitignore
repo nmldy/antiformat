@@ -1,0 +1,18 @@
+# 运行时数据（不包含密钥与状态）
+secret
+status.json
+status.sig
+events.log
+violations.count
+allowlist.sha
+conf.sha
+self.sha
+afctl.sha
+*.pid
+quarantine/
+build/
+*.bak
+*.bak2
+*.bak3
+*.new
+sentinel.*

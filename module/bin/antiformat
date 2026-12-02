@@ -1,0 +1,701 @@
+#!/system/bin/sh
+# AntiFormat v1.5.0 — 核心分区写入防护
+# 新增：TRIM/discard 擦除检测、受监测分区（metadata/super）写入告警
+PATH=/system/bin:/system_ext/bin:/vendor/bin
+export PATH
+
+AF_DIR=/data/adb/antiformat
+MOD_DIR=/data/adb/modules/antiformat
+CONF=$MOD_DIR/config/partitions.conf
+EVENTS=$AF_DIR/events.log
+PIDF=$AF_DIR/guard.pid
+WPIDF=$AF_DIR/watchdog.pid
+STATUS=$AF_DIR/status.json
+SIGF=$AF_DIR/status.sig
+SECRET=$AF_DIR/secret
+DEVMAP=$AF_DIR/devmap
+VIOLF=$AF_DIR/violations.count
+QUAR=$AF_DIR/quarantine
+APPDIR=/sdcard/Android/data/com.garnet.antiformat/files
+SELF=$(readlink -f "$0" 2>/dev/null)
+VERSION=1.5.0
+AFCTL=/data/local/tmp/afctl
+BLK=/system/bin/blockdev
+TOOL_TAMPER=0
+if [ -x "$AFCTL" ]; then
+  base=$(cat "$AF_DIR/afctl.sha" 2>/dev/null)
+  cur=$(sha256sum "$AFCTL" 2>/dev/null | cut -d' ' -f1)
+  if [ -z "$base" ] && [ -n "$cur" ]; then
+    echo "$cur" > "$AF_DIR/afctl.sha"
+    base=$cur
+  fi
+  if [ -n "$cur" ] && [ -n "$base" ] && [ "$cur" = "$base" ]; then
+    "$AFCTL" --getro /dev/block/by-name/boot_a >/dev/null 2>&1 && BLK="$AFCTL"
+  elif [ -n "$cur" ]; then
+    TOOL_TAMPER=1
+  fi
+fi
+WL="init vold ueventd rmt_storage qseecomd update_engine otapreopt_script"
+CONFIG_CHANGED=0
+TOOL_HIJACK=0
+PARTS=""
+WATCH=""
+DISKS=""
+DISK_LOCKED=0
+
+mkdir -p "$AF_DIR"
+[ -f "$VIOLF" ] || echo 0 > "$VIOLF"
+[ -f "$EVENTS" ] || : > "$EVENTS"
+
+now_s() { date +%s; }
+
+is_whitelisted() {
+  case " $WL " in *" $1 "*) return 0 ;; esac
+  case "$1" in
+    android.hardware.*|otapreopt*|*_vendor) return 0 ;;
+  esac
+  return 1
+}
+
+log_event() {
+  ts=$(date '+%m-%d %H:%M:%S')
+  printf '{"ts":"%s","type":"%s","detail":"%s","action":"%s"}\n' \
+    "$ts" "$1" "$(echo "$2" | tr '"' "'")" "$3" >> "$EVENTS"
+  if [ "$(wc -l < "$EVENTS")" -gt 400 ]; then
+    tail -n 300 "$EVENTS" > "$EVENTS.tmp" && mv "$EVENTS.tmp" "$EVENTS"
+  fi
+}
+
+notify() {
+  cmd notification post -S bigtext -t "AntiFormat 拦截" antiformat "$1" >/dev/null 2>&1
+}
+
+bump_violation() {
+  n=$(cat "$VIOLF" 2>/dev/null || echo 0)
+  echo $((n + 1)) > "$VIOLF"
+}
+
+throttle() {
+  f="$AF_DIR/th.$1"
+  t=0
+  [ -f "$f" ] && t=$(cat "$f" 2>/dev/null)
+  n=$(now_s)
+  [ $((n - t)) -lt 60 ] && return 1
+  echo "$n" > "$f"
+  return 0
+}
+
+ensure_secret() {
+  if [ ! -s "$SECRET" ]; then
+    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$SECRET"
+    chmod 600 "$SECRET"
+  fi
+}
+
+preflight() {
+  bad=""
+  for f in blockdev ls awk sed grep cat sleep; do
+    if [ -e "/data/adb/ksu/bin/$f" ] || [ -e "/data/adb/magisk/$f" ]; then
+      bad="$bad $f"
+    fi
+  done
+  if [ -n "$bad" ]; then
+    TOOL_HIJACK=1
+    log_event "tool_hijack" "suspicious:$bad" "warn"
+    notify "检测到可疑工具，可能试图劫持防护：$bad"
+  fi
+  if [ -f "$AF_DIR/conf.sha" ]; then
+    old=$(cat "$AF_DIR/conf.sha" 2>/dev/null)
+    now=$(sha256sum "$CONF" 2>/dev/null | cut -d' ' -f1)
+    if [ -n "$old" ] && [ -n "$now" ] && [ "$old" != "$now" ]; then
+      CONFIG_CHANGED=1
+      log_event "config_changed" "partitions.conf" "warn"
+      notify "分区清单被修改，请确认是否为你本人操作"
+    fi
+  fi
+  sha256sum "$CONF" 2>/dev/null | cut -d' ' -f1 > "$AF_DIR/conf.sha"
+  if [ "$TOOL_TAMPER" = "1" ]; then
+    TOOL_HIJACK=1
+    log_event "afctl_changed" "hash mismatch" "warn"
+    notify "底层控制工具被替换，已回退系统命令"
+  fi
+  sha256sum "$SELF" 2>/dev/null | cut -d' ' -f1 > "$AF_DIR/self.sha"
+  ensure_secret
+}
+
+load_parts() {
+  PARTS=""; WATCH=""
+  [ -f "$CONF" ] || return 0
+  while read -r line; do
+    case "$line" in ''|\#*) continue ;; esac
+    for p in $line; do
+      case "$p" in
+        @*)
+          q=${p#@}
+          [ -e "/dev/block/by-name/$q" ] && WATCH="$WATCH $q"
+          ;;
+        \>*) 
+          q=${p#>}
+          [ -b "/dev/block/$q" ] && DISKS="$DISKS $q"
+          ;;
+        *)
+          [ -e "/dev/block/by-name/$p" ] && PARTS="$PARTS $p"
+          ;;
+      esac
+    done
+  done < "$CONF"
+  PARTS=$(echo $PARTS)
+  WATCH=$(echo $WATCH)
+}
+
+dev_of() {
+  readlink -f "/dev/block/by-name/$1" 2>/dev/null | sed -n 's|.*/||p'
+}
+
+part_of_dev() {
+  [ -f "$DEVMAP" ] || return 1
+  awk -v d="$1" '$1==d{print $2; exit}' "$DEVMAP"
+}
+
+collect_writers() {
+  timeout 4 /system/bin/ls -l /proc/[0-9]*/fd 2>/dev/null | awk '
+    /^\/proc\/[0-9]+\/fd:/{n=split($0,a,"/"); pid=a[3]; next}
+    /-> \/dev\/block\//{print pid"|"$(NF-2)"|"$NF}' | while IFS='|' read -r pid fd tgt; do
+    [ -n "$pid" ] || continue
+    fl=""
+    read -r _ _ fl < "/proc/$pid/fdinfo/$fd" 2>/dev/null
+    [ -n "$fl" ] || continue
+    last=${fl#"${fl%?}"}
+    case "$last" in 1|2|3) ;; *) continue ;; esac
+    comm=""
+    read -r comm < "/proc/$pid/comm" 2>/dev/null
+    echo "$pid|$comm|$tgt"
+  done
+}
+
+read_sectors() {
+  RS_W=0; RS_D=0
+  read -r _1 _2 _3 _4 _5 _6 RS_W _8 _9 _10 _11 _12 _13 RS_D _15 < "/sys/class/block/$1/stat" 2>/dev/null
+  [ -n "$RS_W" ] || RS_W=0
+  [ -n "$RS_D" ] || RS_D=0
+}
+
+lock_all() {
+  LOCKED=0; TOTAL=0; SKIPPED=""
+  : > "$DEVMAP"
+  collect_writers > "$AF_DIR/busy.tmp" 2>/dev/null
+  busy_devs=""
+  while IFS='|' read -r pid comm tgt; do
+    [ -n "$tgt" ] || continue
+    is_whitelisted "$comm" && busy_devs="$busy_devs $(basename "$tgt")"
+  done < "$AF_DIR/busy.tmp"
+  for p in $PARTS; do
+    d=$(dev_of "$p")
+    [ -n "$d" ] || continue
+    TOTAL=$((TOTAL + 1))
+    case " $busy_devs " in
+      *" $d "*) SKIPPED="$SKIPPED $p"; continue ;;
+    esac
+    if $BLK --setro "/dev/block/by-name/$p" 2>/dev/null; then
+      LOCKED=$((LOCKED + 1))
+      echo "$d $p" >> "$DEVMAP"
+    fi
+  done
+  for d in $DISKS; do
+    $BLK --setro "/dev/block/$d" 2>/dev/null && DISK_LOCKED=$((DISK_LOCKED + 1))
+  done
+  SKIPPED=$(echo $SKIPPED)
+}
+
+unlock_all() {
+  n=0
+  for p in $PARTS; do
+    $BLK --setrw "/dev/block/by-name/$p" 2>/dev/null && n=$((n + 1))
+  done
+  for d in $DISKS; do
+    $BLK --setrw "/dev/block/$d" 2>/dev/null && n=$((n + 1))
+  done
+  echo "已解除 $n 个分区的只读"
+  log_event "unlock_all" "count=$n" "manual"
+}
+
+handle_writer() {
+  pid=$1; comm=$2; part=$3; reason=$4
+  bump_violation
+  log_event "write_blocked" "$part|$comm|pid=$pid|$reason" "kill"
+  notify "$part 被 $comm (pid $pid) 尝试写入，已终止"
+  kill -9 "$pid" 2>/dev/null
+}
+
+hunt_kill() {
+  part=$1
+  reason=${2:-write}
+  tgt=$(readlink -f "/dev/block/by-name/$part" 2>/dev/null)
+  [ -n "$tgt" ] || return 0
+  self=$$
+  for d in /proc/[0-9]*; do
+    pid=${d#/proc/}
+    [ "$pid" = "$self" ] && continue
+    [ "$pid" = "1" ] && continue
+    read -r cmd < "$d/cmdline" 2>/dev/null
+    [ -n "$cmd" ] || continue
+    case "$cmd" in *antiformat*) continue ;; esac
+    case "$cmd" in
+      *dd*|*mkfs*|*mke2fs*|*wipefs*|*blockdev*|*fastboot*|*format*|*fdisk*|*sgdisk*|*blkdiscard*|*trim*) ;;
+      *) continue ;;
+    esac
+    comm=""
+    read -r comm < "$d/comm" 2>/dev/null
+    is_whitelisted "$comm" && continue
+    hit=""
+    for f in "$d"/fd/*; do
+      l=$(readlink "$f" 2>/dev/null)
+      [ "$l" = "$tgt" ] && { hit=1; break; }
+    done
+    [ -n "$hit" ] || continue
+    handle_writer "$pid" "$comm" "$part" "$reason"
+  done
+}
+
+sweep_writers() {
+  collect_writers > "$AF_DIR/writers.tmp" 2>/dev/null
+  while IFS='|' read -r pid comm tgt; do
+    [ -n "$pid" ] || continue
+    [ "$pid" = "$$" ] && continue
+    [ "$pid" = "1" ] && continue
+    is_whitelisted "$comm" && continue
+    part=$(part_of_dev "$(basename "$tgt")")
+    [ -n "$part" ] || continue
+    handle_writer "$pid" "$comm" "$part" "fd_scan"
+  done < "$AF_DIR/writers.tmp"
+}
+
+sentinel_scan() {
+  [ -f "$AF_DIR/sentinel.off" ] && return 0
+  [ -x "$MOD_DIR/bin/af-sentinel" ] && /system/bin/sh "$MOD_DIR/bin/af-sentinel"
+}
+
+baseline_sectors() {
+  : > "$AF_DIR/wsectors"
+  for p in $PARTS; do
+    d=$(dev_of "$p")
+    [ -n "$d" ] || continue
+    read_sectors "$d"
+    echo "$d $RS_W $RS_D" >> "$AF_DIR/wsectors"
+  done
+  : > "$AF_DIR/watchsec"
+  for p in $WATCH; do
+    d=$(dev_of "$p")
+    [ -n "$d" ] || continue
+    read_sectors "$d"
+    echo "$d $RS_W $RS_D $p" >> "$AF_DIR/watchsec"
+  done
+}
+
+check_locked_sectors() {
+  [ -f "$AF_DIR/wsectors" ] || return 0
+  : > "$AF_DIR/wsectors.new"
+  while read -r d prevw prevd; do
+    [ -n "$d" ] || continue
+    read_sectors "$d"
+    echo "$d $RS_W $RS_D" >> "$AF_DIR/wsectors.new"
+    part=$(part_of_dev "$d")
+    [ -n "$part" ] || part=$d
+    if [ "$RS_W" -gt "$prevw" ] 2>/dev/null; then
+      bump_violation
+      log_event "sector_growth" "$part|+$((RS_W - prevw))w" "kill"
+      notify "$part 检测到真实写入 $((RS_W - prevw)) 扇区"
+      hunt_kill "$part" "sector_growth"
+    fi
+    if [ "$RS_D" -gt "$prevd" ] 2>/dev/null; then
+      bump_violation
+      log_event "discard_attempt" "$part|+$((RS_D - prevd))d" "kill"
+      notify "$part 检测到 TRIM/擦除 $((RS_D - prevd)) 扇区"
+      hunt_kill "$part" "discard"
+    fi
+  done < "$AF_DIR/wsectors"
+  mv "$AF_DIR/wsectors.new" "$AF_DIR/wsectors" 2>/dev/null
+}
+
+check_watch_sectors() {
+  [ -f "$AF_DIR/watchsec" ] || return 0
+  : > "$AF_DIR/watchsec.new"
+  while read -r d prevw prevd part; do
+    [ -n "$d" ] || continue
+    read_sectors "$d"
+    echo "$d $RS_W $RS_D $part" >> "$AF_DIR/watchsec.new"
+    dw=$((RS_W - prevw))
+    dd_=$((RS_D - prevd))
+    if [ "$dw" -ge 4096 ] 2>/dev/null; then
+      if throttle "w.$part"; then
+        log_event "watch_write" "$part|+${dw}sectors" "warn"
+        notify "受监测分区 $part 被写入 ${dw} 扇区"
+      fi
+    fi
+    if [ "$dd_" -ge 4096 ] 2>/dev/null; then
+      if throttle "d.$part"; then
+        log_event "watch_discard" "$part|+${dd_}sectors" "warn"
+        notify "受监测分区 $part 被 TRIM 擦除"
+      fi
+    fi
+  done < "$AF_DIR/watchsec"
+  mv "$AF_DIR/watchsec.new" "$AF_DIR/watchsec" 2>/dev/null
+}
+
+write_status() {
+  now=$(now_s)
+  up=0
+  [ -n "${START_TS:-}" ] && up=$((now - START_TS))
+  pid=$(cat "$PIDF" 2>/dev/null)
+  viol=$(cat "$VIOLF" 2>/dev/null || echo 0)
+
+  dl=0
+  for d in $DISKS; do
+    rr=""
+    read -r rr < "/sys/class/block/$d/ro" 2>/dev/null
+    [ "$rr" = "1" ] && dl=$((dl + 1))
+  done
+  lk=0; tot=0; plist=""
+  for p in $PARTS; do
+    tot=$((tot + 1))
+    d=$(dev_of "$p")
+    r=""
+    [ -n "$d" ] && read -r r < "/sys/class/block/$d/ro" 2>/dev/null
+    if [ "$r" = "1" ]; then
+      lk=$((lk + 1))
+      plist="$plist,\"$p\""
+    fi
+  done
+  plist=$(echo "$plist" | sed 's/^,//')
+
+  wl=0
+  for p in $WATCH; do
+    wl=$((wl + 1))
+  done
+
+  state="running"
+  [ -f "$PIDF" ] || state="stopped"
+  if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then state="stale"; fi
+
+  wpid=$(cat "$WPIDF" 2>/dev/null)
+  wstate=false
+  [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null && wstate=true
+
+  mod_enabled=true
+  [ -f "$MOD_DIR/disable" ] && mod_enabled=false
+
+  sentinel=true
+  [ -f "$AF_DIR/sentinel.off" ] && sentinel=false
+
+  slot=$(getprop ro.boot.slot_suffix)
+  locked=$(getprop ro.boot.flash.locked)
+  vbs=$(getprop ro.boot.verifiedbootstate)
+  model=$(getprop ro.product.model)
+  ev=$(tail -n 6 "$EVENTS" 2>/dev/null | awk '{printf "%s%s", (NR>1?",":""), $0}')
+
+  tmp=$STATUS.tmp
+  {
+    echo "{"
+    echo "  \"module\":{\"id\":\"antiformat\",\"version\":\"$VERSION\",\"enabled\":$mod_enabled},"
+    echo "  \"guard\":{\"state\":\"$state\",\"pid\":${pid:-0},\"watchdog\":${wpid:-0},\"watchdog_alive\":$wstate,\"uptime\":$up,\"heartbeat\":$now},"
+    echo "  \"device\":{\"model\":\"$model\",\"slot\":\"${slot#_}\",\"bootloader_locked\":$([ "$locked" = "1" ] && echo true || echo false),\"verified_boot\":\"$vbs\"},"
+    echo "  \"lock\":{\"locked\":$lk,\"total\":$tot,\"watch\":$wl,\"disks\":$dl,\"partitions\":[$plist]},"
+    echo "  \"sentinel\":{\"enabled\":$sentinel},"
+    echo "  \"integrity\":{\"config_changed\":$CONFIG_CHANGED,\"tool_hijack\":$TOOL_HIJACK},"
+    echo "  \"violations\":{\"count\":$viol},"
+    echo "  \"events\":[$ev],"
+    echo "  \"updated\":$now"
+    echo "}"
+  } > "$tmp"
+  mv "$tmp" "$STATUS"
+  chmod 644 "$STATUS" 2>/dev/null
+  if [ -d "$APPDIR" ]; then
+    cp "$STATUS" "$APPDIR/status.json" 2>/dev/null
+    chmod 644 "$APPDIR/status.json" 2>/dev/null
+  fi
+  sign_status
+}
+
+sign_status() {
+  s=$(cat "$SECRET" 2>/dev/null)
+  [ -n "$s" ] || return 0
+  sig=$(cat "$SECRET" "$STATUS" 2>/dev/null | sha256sum | cut -d' ' -f1)
+  [ -n "$sig" ] || return 0
+  echo "$sig" > "$SIGF"
+  chmod 644 "$SIGF" 2>/dev/null
+  if [ -d "$APPDIR" ]; then
+    cp "$SIGF" "$APPDIR/status.sig" 2>/dev/null
+    chmod 644 "$APPDIR/status.sig" 2>/dev/null
+  fi
+}
+
+check_dynamic_exec() {
+  for d in /proc/[0-9]*; do
+    pid=${d#/proc/}
+    [ "$pid" = "$$" ] && continue
+    [ "$pid" = "1" ] && continue
+    read -r cl < "$d/cmdline" 2>/dev/null
+    [ -n "$cl" ] || continue
+    case "$cl" in
+      *"base64 -d"*|*"xxd -r"*|*"eval "*|*"sh -c"*base64*|*"sh -c"*xxd*) ;;
+      *) continue ;;
+    esac
+    case "$cl" in *antiformat*) continue ;; esac
+    ppid=$(awk '{print $4}' "$d/stat" 2>/dev/null)
+    pcomm=""
+    [ -n "$ppid" ] && read -r pcomm < "/proc/$ppid/comm" 2>/dev/null
+    case "$pcomm" in
+      sh|bash|ash|dash|mksh|busybox|su)
+        bump_violation
+        log_event "dynamic_exec" "$cl|parent=$pcomm" "kill"
+        notify "检测到动态解码执行：$cl"
+        kill -9 "$pid" 2>/dev/null
+        ;;
+    esac
+  done
+}
+
+protect_module_dir() {
+  MD=/data/adb/modules/antiformat
+  [ -d "$MD" ] || return 0
+  changed=0
+  for f in "$MD/bin/antiformat" "$MD/bin/af-sentinel" "$MD/config/partitions.conf" "$MD/module.prop"; do
+    [ -e "$f" ] || continue
+    attr=$(/system/bin/lsattr -d "$f" 2>/dev/null | cut -d' ' -f1)
+    case "$attr" in
+      *i*) ;;
+      *) /system/bin/chattr +i "$f" 2>/dev/null && changed=1 ;;
+    esac
+  done
+  if [ "$changed" = "1" ]; then
+    log_event "chattr_restore" "module files" "warn"
+    notify "模块文件保护被撤销，已重新加不可变属性"
+  fi
+}
+
+check_mounts() {
+  bad=""
+  for t in /system/bin /system_ext/bin /system/bin/blockdev /system/bin/afctl /data/local/tmp/afctl; do
+    mount 2>/dev/null | grep -qF " on $t " && bad="$bad $t"
+  done
+  if [ -n "$bad" ]; then
+    TOOL_HIJACK=1
+    log_event "mount_hijack" "$bad" "warn"
+    notify "检测到系统目录被覆盖挂载：$bad"
+  fi
+}
+
+guard_loop() {
+  if [ -f "$PIDF" ]; then
+    old=$(cat "$PIDF" 2>/dev/null)
+    if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then
+      echo "已有守护实例在运行"
+      exit 1
+    fi
+  fi
+  sleep 1
+  if [ -f "$PIDF" ]; then
+    old=$(cat "$PIDF" 2>/dev/null)
+    if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then
+      echo "已有守护实例在运行"
+      exit 1
+    fi
+  fi
+  echo $$ > "$PIDF"
+  START_TS=$(now_s)
+  load_parts
+  preflight
+  protect_module_dir
+  lock_all
+  sync 2>/dev/null
+  log_event "guard_start" "locked=$LOCKED/$TOTAL|skipped=$SKIPPED|watch=$(echo $WATCH | wc -w)|slot=$(getprop ro.boot.slot_suffix)" "none"
+  write_status
+  baseline_sectors
+
+  hb=0
+  while :; do
+    if [ -f "$AF_DIR/stop" ]; then
+      rm -f "$AF_DIR/stop"
+      break
+    fi
+
+    while read -r d p; do
+      r=""
+      read -r r < "/sys/class/block/$d/ro" 2>/dev/null
+      if [ "$r" != "1" ]; then
+        $BLK --setro "/dev/block/by-name/$p" 2>/dev/null
+        hunt_kill "$p" "ro_reverted"
+      fi
+    done < "$DEVMAP"
+
+    if [ $((hb % 2)) -eq 0 ]; then
+      check_locked_sectors
+      check_watch_sectors
+    fi
+
+    if [ "$hb" -gt 0 ] && [ $((hb % 16)) -eq 0 ]; then
+      sweep_writers
+    fi
+    if [ "$hb" -gt 0 ] && [ $((hb % 2)) -eq 0 ]; then
+      sentinel_scan
+    fi
+    if [ "$hb" -gt 0 ] && [ $((hb % 8)) -eq 0 ]; then
+      protect_module_dir
+      check_dynamic_exec
+      check_mounts
+    fi
+    if [ $((hb % 6)) -eq 0 ]; then
+      write_status
+    fi
+    hb=$((hb + 1))
+    sleep 0.5
+  done
+
+  rm -f "$PIDF"
+  log_event "guard_stop" "uptime=$(( $(now_s) - START_TS ))" "none"
+  write_status
+}
+
+watchdog2_loop() {
+  echo $$ > "$AF_DIR/watchdog2.pid"
+  : > "$AF_DIR/watchdog.on"
+  while [ -f "$AF_DIR/watchdog.on" ]; do
+    g=$(cat "$PIDF" 2>/dev/null)
+    if [ -z "$g" ] || ! kill -0 "$g" 2>/dev/null; then
+      rm -f "$PIDF"
+      setsid /system/bin/sh "$SELF" guard >> "$AF_DIR/guard.out" 2>&1 &
+      sleep 3
+    fi
+    w=$(cat "$WPIDF" 2>/dev/null)
+    if [ -z "$w" ] || ! kill -0 "$w" 2>/dev/null; then
+      setsid /system/bin/sh "$SELF" watchdog >> "$AF_DIR/guard.out" 2>&1 &
+      sleep 2
+    fi
+    sleep 3
+  done
+  rm -f "$AF_DIR/watchdog2.pid"
+}
+
+watchdog_loop() {
+  echo $$ > "$WPIDF"
+  : > "$AF_DIR/watchdog.on"
+  while [ -f "$AF_DIR/watchdog.on" ]; do
+    g=$(cat "$PIDF" 2>/dev/null)
+    if [ -z "$g" ] || ! kill -0 "$g" 2>/dev/null; then
+      log_event "guard_restart" "watchdog" "restart"
+      notify "守护进程被终止，看护已重新拉起"
+      rm -f "$PIDF"
+      setsid /system/bin/sh "$SELF" guard >> "$AF_DIR/guard.out" 2>&1 &
+      sleep 4
+    fi
+    sleep 2
+  done
+  rm -f "$WPIDF"
+}
+
+cmd=${1:-status}
+
+case "$cmd" in
+  start)
+    load_parts
+    if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then
+      echo "守护已在运行: $(cat "$PIDF")"
+      exit 0
+    fi
+    rm -f "$AF_DIR/stop"
+    setsid /system/bin/sh "$SELF" guard >> "$AF_DIR/guard.out" 2>&1 &
+    sleep 2
+    if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then
+      echo "已启动，guard pid=$(cat "$PIDF")"
+      if [ ! -f "$WPIDF" ] || ! kill -0 "$(cat "$WPIDF" 2>/dev/null)" 2>/dev/null; then
+        setsid /system/bin/sh "$SELF" watchdog >> "$AF_DIR/guard.out" 2>&1 &
+        sleep 1
+      fi
+      echo "看护 pid=$(cat "$WPIDF" 2>/dev/null)"
+      if [ ! -f "$AF_DIR/watchdog2.pid" ] || ! kill -0 "$(cat "$AF_DIR/watchdog2.pid" 2>/dev/null)" 2>/dev/null; then
+        setsid /system/bin/sh "$SELF" watchdog2 >> "$AF_DIR/guard.out" 2>&1 &
+        sleep 1
+      fi
+      write_status
+    else
+      echo "启动失败"
+      tail -5 "$AF_DIR/guard.out" 2>/dev/null
+      exit 1
+    fi
+    ;;
+  stop)
+    rm -f "$AF_DIR/watchdog.on"
+    [ -f "$AF_DIR/watchdog2.pid" ] && kill -9 "$(cat "$AF_DIR/watchdog2.pid" 2>/dev/null)" 2>/dev/null
+    rm -f "$AF_DIR/watchdog2.pid"
+    if [ -f "$WPIDF" ]; then
+      kill -9 "$(cat "$WPIDF" 2>/dev/null)" 2>/dev/null
+      rm -f "$WPIDF"
+    fi
+    if [ -f "$PIDF" ]; then
+      touch "$AF_DIR/stop"
+      sleep 2
+      kill -9 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null
+      rm -f "$PIDF"
+    fi
+    log_event "stop" "manual" "none"
+    echo "守护与看护已停止（分区仍保持只读，需解除用 unlock）"
+    write_status
+    ;;
+  lock)
+    load_parts
+    lock_all
+    echo "已锁定 $LOCKED/$TOTAL 个分区${SKIPPED:+；跳过($SKIPPED)}；监测 $(echo $WATCH | wc -w) 个"
+    write_status
+    ;;
+  unlock)
+    load_parts
+    unlock_all
+    write_status
+    ;;
+  status)
+    load_parts
+    write_status
+    cat "$STATUS"
+    ;;
+  events)
+    tail -n "${2:-20}" "$EVENTS"
+    ;;
+  sentinel)
+    case "${2:-on}" in
+      on) rm -f "$AF_DIR/sentinel.off"; echo "脚本哨兵: 开启";;
+      off) : > "$AF_DIR/sentinel.off"; echo "脚本哨兵: 关闭";;
+    esac
+    write_status
+    ;;
+  guard)
+    guard_loop
+    ;;
+  watchdog2)
+    watchdog2_loop
+    ;;
+  watchdog)
+    watchdog_loop
+    ;;
+  selftest)
+    img=/data/local/tmp/af_test.img
+    dd if=/dev/zero of=$img bs=1024 count=4096 >/dev/null 2>&1
+    loop=$(losetup -f 2>/dev/null)
+    losetup "$loop" "$img" 2>/dev/null || { echo "losetup 失败"; exit 1; }
+    $BLK --setro "$loop"
+    echo test | dd of="$loop" bs=512 count=1 conv=notrunc >/dev/null 2>&1
+    rc=$?
+    $BLK --setrw "$loop"
+    losetup -d "$loop"
+    rm -f "$img"
+    if [ $rc -ne 0 ]; then
+      echo "SELFTEST PASS: 只读设备写入被拒绝 (rc=$rc)"
+    else
+      echo "SELFTEST FAIL: 只读设备仍可写入"
+      exit 1
+    fi
+    ;;
+  *)
+    echo "用法: antiformat start|stop|status|lock|unlock|events|sentinel on/off|selftest"
+    exit 1
+    ;;
+esac
