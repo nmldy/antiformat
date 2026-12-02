@@ -16,3 +16,4 @@ build/
 *.bak3
 *.new
 sentinel.*
+dist/
