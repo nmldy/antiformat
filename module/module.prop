@@ -1,6 +1,6 @@
 id=antiformat
 name=AntiFormat 防格机
-version=v1.6.0
-versionCode=160
+version=v1.0.0
+versionCode=1
 author=garnet
-description=核心分区写入防护：71 分区 + 6 整盘只读锁定，0.5s 轮询与扇区/TRIM 监控，拦截即终止进程；三进程互保、chattr 保护、脚本哨兵、状态签名。支持临时 root。
+description=锁定核心分区为只读，实时终止向分区写入的进程并通知。配套 App 可查看状态。

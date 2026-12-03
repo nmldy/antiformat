@@ -252,8 +252,19 @@ public class MainActivity extends Activity {
                 }
             });
         }
+        @JavascriptInterface
+        public String query(String cmd) {
+            return runSu(cmd);
+        }
 
         @JavascriptInterface
+        public String appVersion() {
+            try {
+                return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            } catch (Exception e) {
+                return "?";
+            }
+        }
         public void startService() {
             startMonitor();
         }

@@ -210,6 +210,7 @@ lock_all() {
     fi
   done
   for d in $DISKS; do
+    [ -f "$AF_DIR/no_disks" ] && continue
     $BLK --setro "/dev/block/$d" 2>/dev/null && DISK_LOCKED=$((DISK_LOCKED + 1))
   done
   SKIPPED=$(echo $SKIPPED)
@@ -357,6 +358,10 @@ write_status() {
   pid=$(cat "$PIDF" 2>/dev/null)
   viol=$(cat "$VIOLF" 2>/dev/null || echo 0)
 
+  chat=true
+  [ -f "$AF_DIR/no_chattr" ] && chat=false
+  dsk=true
+  [ -f "$AF_DIR/no_disks" ] && dsk=false
   dl=0
   for d in $DISKS; do
     rr=""
@@ -408,6 +413,7 @@ write_status() {
     echo "  \"guard\":{\"state\":\"$state\",\"pid\":${pid:-0},\"watchdog\":${wpid:-0},\"watchdog_alive\":$wstate,\"uptime\":$up,\"heartbeat\":$now},"
     echo "  \"device\":{\"model\":\"$model\",\"slot\":\"${slot#_}\",\"bootloader_locked\":$([ "$locked" = "1" ] && echo true || echo false),\"verified_boot\":\"$vbs\"},"
     echo "  \"lock\":{\"locked\":$lk,\"total\":$tot,\"watch\":$wl,\"disks\":$dl,\"partitions\":[$plist]},"
+  echo "  \"features\":{\"sentinel\":$sentinel,\"chattr\":$chat,\"disks\":$dsk},"
     echo "  \"sentinel\":{\"enabled\":$sentinel},"
     echo "  \"integrity\":{\"config_changed\":$CONFIG_CHANGED,\"tool_hijack\":$TOOL_HIJACK},"
     echo "  \"violations\":{\"count\":$viol},"
@@ -464,6 +470,7 @@ check_dynamic_exec() {
 }
 
 protect_module_dir() {
+  [ -f "$AF_DIR/no_chattr" ] && return 0
   MD=/data/adb/modules/antiformat
   [ -d "$MD" ] || return 0
   changed=0
@@ -667,6 +674,55 @@ case "$cmd" in
     ;;
   events)
     tail -n "${2:-20}" "$EVENTS"
+    ;;
+  partitions)
+    load_parts
+    NEVER="userdata metadata super persist modemst1 modemst2 fsg fsc ssd ALIGN_TO_128K_1 ALIGN_TO_128K_2 oops minidump crash_history logfs dbg xbl_sc_logs"
+    echo "["
+    f=1
+    for p in $(ls /dev/block/by-name 2>/dev/null); do
+      d=$(dev_of "$p")
+      [ -n "$d" ] || continue
+      case " $NEVER " in *" $p "*) continue ;; esac
+      en=0
+      grep -qw "$p" "$CONF" 2>/dev/null && en=1
+      ro=""
+      read -r ro < "/sys/class/block/$d/ro" 2>/dev/null
+      sz=$(cat "/sys/class/block/$d/size" 2>/dev/null); sz=$(( ${sz:-0} * 512 ))
+      [ $f -eq 1 ] || echo ","
+      f=0
+      printf '{"name":"%s","size":%s,"enabled":%s,"ro":%s}' "$p" "${sz:-0}" "$en" "${ro:-0}"
+    done
+    echo ""
+    echo "]"
+    ;;
+  setparts)
+    shift
+    list="$*"
+    chattr -i "$CONF" 2>/dev/null
+    keep=$(grep -E '^[@>]' "$CONF" 2>/dev/null)
+    {
+      echo "# AntiFormat 核心分区清单（由 App 生成）"
+      echo "# @ 前缀=只监测，> 前缀=整盘设备"
+      for p in $list; do
+        case "$p" in @*|'>'*) continue ;; esac
+        echo "$p"
+      done
+      [ -n "$keep" ] && echo "$keep"
+    } > "$CONF"
+    chattr +i "$CONF" 2>/dev/null
+    echo "已写入 $(echo $list | wc -w) 个分区，重启守护生效"
+    ;;
+  toggle)
+    feat=$2
+    act=$3
+    case "$feat" in
+      chattr) if [ "$act" = "on" ]; then rm -f "$AF_DIR/no_chattr"; else : > "$AF_DIR/no_chattr"; fi ;;
+      disks) if [ "$act" = "on" ]; then rm -f "$AF_DIR/no_disks"; else : > "$AF_DIR/no_disks"; fi ;;
+      sentinel) if [ "$act" = "on" ]; then rm -f "$AF_DIR/sentinel.off"; else : > "$AF_DIR/sentinel.off"; fi ;;
+      *) echo "unknown feature"; exit 1 ;;
+    esac
+    echo "$feat=$act"
     ;;
   sentinel)
     case "${2:-on}" in
