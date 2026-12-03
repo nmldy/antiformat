@@ -36,6 +36,7 @@ if [ -x "$AFCTL" ]; then
   fi
 fi
 WL="init vold ueventd rmt_storage qseecomd update_engine otapreopt_script"
+CORE_MUST="boot_a boot_b init_boot_a init_boot_b vendor_boot_a vendor_boot_b dtbo_a dtbo_b vbmeta_a vbmeta_b vbmeta_system_a vbmeta_system_b misc"
 CONFIG_CHANGED=0
 TOOL_HIJACK=0
 PARTS=""
@@ -93,6 +94,7 @@ ensure_secret() {
 }
 
 preflight() {
+  ensure_secret
   bad=""
   for f in blockdev ls awk sed grep cat sleep; do
     if [ -e "/data/adb/ksu/bin/$f" ] || [ -e "/data/adb/magisk/$f" ]; then
@@ -104,23 +106,25 @@ preflight() {
     log_event "tool_hijack" "suspicious:$bad" "warn"
     notify "检测到可疑工具，可能试图劫持防护：$bad"
   fi
-  if [ -f "$AF_DIR/conf.sha" ]; then
-    old=$(cat "$AF_DIR/conf.sha" 2>/dev/null)
-    now=$(sha256sum "$CONF" 2>/dev/null | cut -d' ' -f1)
-    if [ -n "$old" ] && [ -n "$now" ] && [ "$old" != "$now" ]; then
-      CONFIG_CHANGED=1
-      log_event "config_changed" "partitions.conf" "warn"
-      notify "分区清单被修改，请确认是否为你本人操作"
-    fi
-  fi
-  sha256sum "$CONF" 2>/dev/null | cut -d' ' -f1 > "$AF_DIR/conf.sha"
   if [ "$TOOL_TAMPER" = "1" ]; then
     TOOL_HIJACK=1
     log_event "afctl_changed" "hash mismatch" "warn"
     notify "底层控制工具被替换，已回退系统命令"
   fi
+  olds=$(cat "$AF_DIR/conf.sig" 2>/dev/null)
+  nows=$(cat "$SECRET" "$CONF" 2>/dev/null | sha256sum | cut -d' ' -f1)
+  if [ -n "$olds" ] && [ -n "$nows" ] && [ "$olds" != "$nows" ]; then
+    CONFIG_CHANGED=1
+    log_event "config_changed" "partitions.conf" "warn"
+    notify "分区清单被修改，请确认是否为你本人操作"
+  fi
+  echo "$nows" > "$AF_DIR/conf.sig"
+  chmod 644 "$AF_DIR/conf.sig" 2>/dev/null
+  if [ -d "$APPDIR" ]; then
+    cp "$AF_DIR/conf.sig" "$APPDIR/conf.sig" 2>/dev/null
+    chmod 644 "$APPDIR/conf.sig" 2>/dev/null
+  fi
   sha256sum "$SELF" 2>/dev/null | cut -d' ' -f1 > "$AF_DIR/self.sha"
-  ensure_secret
 }
 
 load_parts() {
@@ -144,6 +148,10 @@ load_parts() {
       esac
     done
   done < "$CONF"
+  for p in $CORE_MUST; do
+    [ -e "/dev/block/by-name/$p" ] || continue
+    case " $PARTS " in *" $p "*) ;; *) PARTS="$PARTS $p" ;; esac
+  done
   PARTS=$(echo $PARTS)
   WATCH=$(echo $WATCH)
 }
