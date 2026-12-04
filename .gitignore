@@ -17,3 +17,4 @@ build/
 *.new
 sentinel.*
 dist/
+*.apk

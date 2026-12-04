@@ -1,6 +1,6 @@
 id=antiformat
 name=AntiFormat 防格机
-version=v2.1
-versionCode=210
+version=v2.2
+versionCode=220
 author=garnet
 description=锁定核心分区为只读，实时终止向分区写入的进程并通知。配套 App 可查看状态。

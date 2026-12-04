@@ -10,14 +10,36 @@ Android 核心分区写入防护 —— 专治"格机"。
 
 ## 它到底能做什么
 
-### 1. 分区只读锁定
+### 1. 分区只读锁定（按规则自动分类）
 
-默认锁定 **71 个核心分区**，全部是可写坏就开不了机的：
+不依赖硬编码清单——守护遍历 `/dev/block/by-name`，按分区名规则分三类：
 
-- 引导链：`boot_a/b`、`vendor_boot_a/b`、`dtbo_a/b`、`vbmeta_a/b`、`vbmeta_system_a/b`、`recovery_a/b`
-- 基带：`modem_a/b`
-- 设备身份：`persist`、`misc`、`apdp`、`apdp2`、`cdt`、`devinfo`、`dip`、`frp`、`secdata`、`storsec`、`uefivarstore`
-- 引导固件：`xbl_*`、`abl_*`、`tz_*`、`aop_*`、`hyp_*`、`devcfg_*`、`qupfw_*`、`uefi_*`、`uefisecapp_*`、`featenabler_*`、`mdtp_*`、`shrm_*`、`cpucp_*`、`imagefv_*`、`multiimg*`、`qweslicstore_*`、`dsp_*`、`bluetooth_*`
+**必锁（must）**：写坏必砖、且运行期不会被写
+
+```
+boot / boot_a / boot_b / init_boot* / vendor_boot* / dtbo* / vbmeta* / recovery*
+lk / lk2* / md1img* / scp* / sspm* / mcupm* / gz* / tee* / tz* / xbl* / abl* / hyp* / aop* / devcfg* / qupfw*
+proinfo* / seccfg* / nvdata* / nvram* / nvcfg* / persist* / modem* / efs* / md_udc*
+misc* / cdt* / devinfo* / frp* / apdp* / dip
+uefi* / uefisecapp* / featenabler* / mdtp* / shrm* / cpucp* / imagefv* / multiimg* / dsp* / bluetooth*
+```
+
+**可选（optional）**：系统运行期会写，默认关闭，可在 App 里手动启用
+
+```
+uefivarstore / secdata / storsec / keymaster* / keystore* / limits / mbnconfig
+modemst* / fsg / bk* / qmcs / rtice / toolsfv
+```
+
+**排除（never）**：绝不锁
+
+```
+userdata / metadata / super / cache / logfs / oops / minidump / crash_history / dbg / ssd / fsc / ALIGN_*
+```
+
+同一份规则同时适配高通与天玑：`lk`、`md1img`、`scp`、`sspm`、`gz`、`proinfo`、`seccfg`、`nvdata`、`nvram` 都能识别；A-only 的 `boot` 和 A/B 的 `boot_a/boot_b` 也都能匹配。未知分区默认不锁。
+
+配置文件 `partitions.conf` 只记录差异：`+name` 强制启用可选分区，`-name` 强制禁用默认分区，`@name` 只监测，`>name` 整盘设备。
 
 ### 2. 整盘只读（防"写满整个硬盘"）
 
