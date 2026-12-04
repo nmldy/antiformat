@@ -32,11 +32,16 @@ public class MonitorService extends Service {
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
+            boolean on = true;
             try {
-                check();
+                android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+                on = pm != null && pm.isInteractive();
             } catch (Exception ignored) {
             }
-            h.postDelayed(this, 4000);
+            if (on) {
+                try { check(); } catch (Exception ignored) { }
+            }
+            h.postDelayed(this, on ? 4000 : 20000);
         }
     };
 

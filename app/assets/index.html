@@ -132,7 +132,7 @@
 
     <section class="stats">
       <div class="card"><div class="num" id="locked">-</div><div class="lbl">锁定分区</div></div>
-      <div class="card"><div class="num" id="viol">-</div><div class="lbl">拦截次数</div></div>
+      <div class="card"><div class="num" id="viol">-</div><div class="lbl">当日拦截</div></div>
       <div class="card"><div class="num" id="uptime">-</div><div class="lbl">运行时长</div></div>
     </section>
 
@@ -169,12 +169,14 @@
       <div class="box-title">保护开关</div>
       <div class="swrow"><div>守护进程<small>关闭后不再监控与拦截</small></div>
         <label class="sw"><input type="checkbox" id="swGuard"><i></i></label></div>
-      <div class="swrow"><div>脚本哨兵<small>扫描并隔离可疑格机脚本</small></div>
+      <div class="swrow" id="rowSentinel"><div>脚本哨兵<small>扫描并隔离可疑格机脚本</small></div>
         <label class="sw"><input type="checkbox" id="swSentinel"><i></i></label></div>
-      <div class="swrow"><div>文件不可变<small>chattr +i 防止模块被删改</small></div>
+      <div class="swrow" id="rowChattr"><div>文件不可变<small>chattr +i 防止模块被删改</small></div>
         <label class="sw"><input type="checkbox" id="swChattr"><i></i></label></div>
-      <div class="swrow"><div>整盘锁定<small>防止 dd 整盘覆盖分区表</small></div>
+      <div class="swrow" id="rowDisks"><div>整盘锁定<small>防止 dd 整盘覆盖分区表</small></div>
         <label class="sw"><input type="checkbox" id="swDisks"><i></i></label></div>
+      <div class="swrow" id="rowBattery"><div>息屏省电<small>息屏时暂停监控，降低待机耗电</small></div>
+        <label class="sw"><input type="checkbox" id="swBattery"><i></i></label></div>
     </section>
 
     <section class="box">
@@ -214,6 +216,8 @@
 <script>
 var $ = function(id){ return document.getElementById(id); };
 var parts = [];
+var pending = {};
+var lastGuardState = false;
 
 function fmtDur(s){
   if (s < 60) return s + "s";
@@ -234,15 +238,28 @@ function toast(msg){
   t.textContent = msg;
   t.classList.add("show");
   clearTimeout(t._h);
-  t._h = setTimeout(function(){ t.classList.remove("show"); }, 3000);
+  t._h = setTimeout(function(){ t.classList.remove("show"); }, 2600);
+}
+
+/* 子开关随父开关显示/隐藏 */
+function showChildren(show){
+  ["rowSentinel","rowChattr","rowDisks","rowBattery"].forEach(function(id){
+    var el = $(id);
+    if (el) el.style.display = show ? "" : "none";
+  });
 }
 
 function render(d){
   var dot = $("dot"), st = $("stateText"), hint = $("stateHint");
   var alerts = [];
   dot.className = "dot";
+  var running = !!(d && d.guard && d.guard.state === "running");
+  lastGuardState = running;
+
   var locked = d && d.lock ? d.lock.locked + "/" + d.lock.total : "0";
-  var viol = d && d.violations ? d.violations.count : "0";
+  var violToday = (d && d.violations)
+      ? (d.violations.today !== undefined ? d.violations.today : d.violations.count)
+      : 0;
 
   if (!d || d.error === "nostatus") {
     st.textContent = "尚未启动";
@@ -251,7 +268,7 @@ function render(d){
     $("locked").textContent = "0";
     $("viol").textContent = "0";
     $("uptime").textContent = "-";
-  } else if (d.guard && d.guard.state === "running") {
+  } else if (running) {
     var age = d.age === undefined ? 0 : d.age;
     if (age > 20) {
       st.textContent = "守护已掉线";
@@ -265,13 +282,13 @@ function render(d){
       if (!d.guard.watchdog_alive) alerts.push("看护进程离线，守护被杀后将无人重启");
     }
     $("locked").textContent = locked;
-    $("viol").textContent = viol;
+    $("viol").textContent = violToday;
     $("uptime").textContent = d.guard ? fmtDur(d.guard.uptime || 0) : "-";
   } else {
     st.textContent = "防护已停止";
     hint.textContent = "分区仍保持只读，监控未运行";
     $("locked").textContent = locked;
-    $("viol").textContent = viol;
+    $("viol").textContent = violToday;
     $("uptime").textContent = "-";
   }
 
@@ -322,14 +339,15 @@ function render(d){
   }
   $("foot").textContent = foot;
 
-  // 同步设置页开关
+  /* 开关同步：正在操作的开关不覆盖用户刚点的状态 */
   if (d && d.features) {
-    $("swSentinel").checked = !!d.features.sentinel;
-    $("swChattr").checked = !!d.features.chattr;
-    $("swDisks").checked = !!d.features.disks;
-    $("swGuard").checked = !!(d.guard && d.guard.state === "running");
+    if (!pending.sentinel) $("swSentinel").checked = !!d.features.sentinel;
+    if (!pending.chattr) $("swChattr").checked = !!d.features.chattr;
+    if (!pending.disks) $("swDisks").checked = !!d.features.disks;
+    if (!pending.battery) $("swBattery").checked = !!d.features.battery;
   }
-  // 版本
+  if (!pending.guard) { $("swGuard").checked = running; showChildren(running); }
+
   var av = "";
   try { av = AF.appVersion(); } catch (e) { av = "?"; }
   var mv = (d && d.module) ? d.module.version : "-";
@@ -366,13 +384,19 @@ function loadParts(){
   var raw = "";
   try { raw = AF.query("partitions"); } catch (e) { raw = "[]"; }
   try { parts = JSON.parse(raw); } catch (e) { parts = []; }
-  if (!parts.length) { $("partList").innerHTML = '<span class="empty">读取失败，需要 root 授权</span>';
-                       $("partCount").textContent = "0 个"; return; }
-  $("partCount").textContent = parts.length + " 个可选 · 已选 " +
-      parts.filter(function(p){return p.enabled;}).length;
+  if (!parts.length) {
+    $("partList").innerHTML = '<span class="empty">读取失败，需要 root 授权</span>';
+    $("partCount").textContent = "0 个";
+    return;
+  }
+  updatePartCount();
   $("partList").innerHTML = parts.map(function(p, i){
     return '<span class="chip' + (p.enabled ? ' on' : '') + '" data-i="' + i + '">' + esc(p.name) + '</span>';
   }).join("");
+}
+function updatePartCount(){
+  $("partCount").textContent = parts.length + " 个可选 · 已选 " +
+      parts.filter(function(p){return p.enabled;}).length;
 }
 $("btnLoadParts").onclick = loadParts;
 $("partList").onclick = function(e){
@@ -381,8 +405,7 @@ $("partList").onclick = function(e){
   var i = +t.getAttribute("data-i");
   parts[i].enabled = parts[i].enabled ? 0 : 1;
   t.classList.toggle("on");
-  $("partCount").textContent = parts.length + " 个可选 · 已选 " +
-      parts.filter(function(p){return p.enabled;}).length;
+  updatePartCount();
 };
 $("btnSaveParts").onclick = function(){
   if (!parts.length) { toast("请先读取分区"); return; }
@@ -393,25 +416,74 @@ $("btnSaveParts").onclick = function(){
   setTimeout(function(){ AF.run("start"); }, 800);
 };
 
-/* 开关 */
+/* 开关：点击立即切换，失败再回滚 */
+function optimistic(key, cmd, el, want, okMsg, failMsg){
+  pending[key] = true;
+  setTimeout(function(){
+    var out = "", ok = false;
+    try {
+      out = AF.query(cmd);
+      ok = (out.indexOf("ERR") !== 0) && (out.indexOf("unknown") < 0) && (out.length > 0);
+    } catch (e) { ok = false; }
+    setTimeout(function(){
+      pending[key] = false;
+      if (!ok) {
+        el.checked = !want;
+        toast(failMsg);
+      } else toast(okMsg);
+      refresh();
+    }, 350);
+  }, 60);
+}
+
 $("swSentinel").onchange = function(){
-  var r = ""; try { r = AF.query("toggle sentinel " + (this.checked ? "on" : "off")); } catch(e){}
-  toast(r); refresh();
+  var want = this.checked;
+  optimistic("sentinel", "toggle sentinel " + (want ? "on" : "off"), this, want,
+             want ? "脚本哨兵已开启" : "脚本哨兵已关闭", "操作失败，已恢复");
 };
 $("swChattr").onchange = function(){
-  var r = ""; try { r = AF.query("toggle chattr " + (this.checked ? "on" : "off")); } catch(e){}
-  toast(r); refresh();
+  var want = this.checked;
+  optimistic("chattr", "toggle chattr " + (want ? "on" : "off"), this, want,
+             want ? "文件保护已开启" : "文件保护已关闭", "操作失败，已恢复");
 };
 $("swDisks").onchange = function(){
-  var r = ""; try { r = AF.query("toggle disks " + (this.checked ? "on" : "off")); } catch(e){}
-  toast(r); setTimeout(function(){ AF.run("start"); }, 500);
-};
-$("swGuard").onchange = function(){
-  if (this.checked) AF.run("start"); else AF.run("stop");
-  toast(this.checked ? "正在启动守护…" : "正在停止守护…");
+  var want = this.checked;
+  optimistic("disks", "toggle disks " + (want ? "on" : "off"), this, want,
+             want ? "整盘锁定已开启" : "整盘锁定已关闭", "操作失败，已恢复");
 };
 
-/* 主页按钮 */
+$("swBattery").onchange = function(){
+  var want = this.checked;
+  optimistic("battery", "toggle battery " + (want ? "on" : "off"), this, want,
+             want ? "息屏省电已开启" : "息屏省电已关闭", "操作失败，已恢复");
+};
+
+$("swGuard").onchange = function(){
+  var el = this, want = el.checked;
+  pending.guard = true;
+  showChildren(want);
+  toast(want ? "正在启动守护…" : "正在停止守护…");
+  setTimeout(function(){
+    try { AF.run(want ? "start" : "stop"); } catch (e) {}
+    var tries = 0;
+    var iv = setInterval(function(){
+      tries++;
+      refresh();
+      var ok = (lastGuardState === want);
+      if (ok || tries >= 10) {
+        clearInterval(iv);
+        pending.guard = false;
+        if (!ok) {
+          el.checked = !want;
+          showChildren(!want);
+          toast("操作失败，已恢复");
+        } else toast(want ? "守护已启动" : "守护已停止");
+        refresh();
+      }
+    }, 700);
+  }, 60);
+};
+
 $("btnStart").onclick = function(){ AF.run("start"); toast("正在启动守护…"); };
 $("btnStop").onclick = function(){ AF.run("stop"); toast("正在停止守护…"); };
 

@@ -18,7 +18,7 @@ VIOLF=$AF_DIR/violations.count
 QUAR=$AF_DIR/quarantine
 APPDIR=/sdcard/Android/data/com.garnet.antiformat/files
 SELF=$(readlink -f "$0" 2>/dev/null)
-VERSION=1.7.0
+VERSION=2.1
 AFCTL=/data/local/tmp/afctl
 BLK=/system/bin/blockdev
 TOOL_TAMPER=0
@@ -74,6 +74,10 @@ notify() {
 bump_violation() {
   n=$(cat "$VIOLF" 2>/dev/null || echo 0)
   echo $((n + 1)) > "$VIOLF"
+  d=$(date +%Y%m%d)
+  vd=$(cat "$AF_DIR/violations.day" 2>/dev/null)
+  case "$vd" in "$d "*) c=${vd#* } ;; *) c=0 ;; esac
+  echo "$d $((c + 1))" > "$AF_DIR/violations.day"
 }
 
 throttle() {
@@ -198,6 +202,7 @@ lock_all() {
     is_whitelisted "$comm" && busy_devs="$busy_devs $(basename "$tgt")"
   done < "$AF_DIR/busy.tmp"
   for p in $PARTS; do
+    case " $DISKS " in *" $p "*) continue ;; esac
     d=$(dev_of "$p")
     [ -n "$d" ] || continue
     TOTAL=$((TOTAL + 1))
@@ -358,6 +363,8 @@ write_status() {
   pid=$(cat "$PIDF" 2>/dev/null)
   viol=$(cat "$VIOLF" 2>/dev/null || echo 0)
 
+  bat=true
+  [ -f "$AF_DIR/always_on" ] && bat=false
   chat=true
   [ -f "$AF_DIR/no_chattr" ] && chat=false
   dsk=true
@@ -413,10 +420,13 @@ write_status() {
     echo "  \"guard\":{\"state\":\"$state\",\"pid\":${pid:-0},\"watchdog\":${wpid:-0},\"watchdog_alive\":$wstate,\"uptime\":$up,\"heartbeat\":$now},"
     echo "  \"device\":{\"model\":\"$model\",\"slot\":\"${slot#_}\",\"bootloader_locked\":$([ "$locked" = "1" ] && echo true || echo false),\"verified_boot\":\"$vbs\"},"
     echo "  \"lock\":{\"locked\":$lk,\"total\":$tot,\"watch\":$wl,\"disks\":$dl,\"partitions\":[$plist]},"
-  echo "  \"features\":{\"sentinel\":$sentinel,\"chattr\":$chat,\"disks\":$dsk},"
+  echo "  \"features\":{\"sentinel\":$sentinel,\"chattr\":$chat,\"disks\":$dsk,\"battery\":$bat},"
     echo "  \"sentinel\":{\"enabled\":$sentinel},"
     echo "  \"integrity\":{\"config_changed\":$CONFIG_CHANGED,\"tool_hijack\":$TOOL_HIJACK},"
-    echo "  \"violations\":{\"count\":$viol},"
+    td=$(date +%Y%m%d)
+    vd=$(cat "$AF_DIR/violations.day" 2>/dev/null)
+    case "$vd" in "$td "*) vt=${vd#* } ;; *) vt=0 ;; esac
+    echo "  \"violations\":{\"count\":$viol,\"today\":$vt},"
     echo "  \"events\":[$ev],"
     echo "  \"updated\":$now"
     echo "}"
@@ -467,6 +477,15 @@ check_dynamic_exec() {
         ;;
     esac
   done
+}
+
+screen_on() {
+  sb=""; sd=""
+  read -r sb < /sys/class/backlight/panel0-backlight/brightness 2>/dev/null
+  read -r sd < /sys/class/drm/card0-DSI-1/dpms 2>/dev/null
+  if [ "$sd" = "Off" ]; then SCR_ON=0; return 1; fi
+  if [ -n "$sb" ] && [ "$sb" = "0" ]; then SCR_ON=0; return 1; fi
+  SCR_ON=1; return 0
 }
 
 protect_module_dir() {
@@ -533,6 +552,8 @@ guard_loop() {
       rm -f "$AF_DIR/stop"
       break
     fi
+    screen_on
+    [ -f "$AF_DIR/always_on" ] && SCR_ON=1
 
     while read -r d p; do
       r=""
@@ -548,10 +569,10 @@ guard_loop() {
       check_watch_sectors
     fi
 
-    if [ "$hb" -gt 0 ] && [ $((hb % 16)) -eq 0 ]; then
+    if [ "$SCR_ON" = "1" ] && [ "$hb" -gt 0 ] && [ $((hb % 16)) -eq 0 ]; then
       sweep_writers
     fi
-    if [ "$hb" -gt 0 ] && [ $((hb % 2)) -eq 0 ]; then
+    if [ "$SCR_ON" = "1" ] && [ "$hb" -gt 0 ] && [ $((hb % 2)) -eq 0 ]; then
       sentinel_scan
     fi
     if [ "$hb" -gt 0 ] && [ $((hb % 8)) -eq 0 ]; then
@@ -563,7 +584,7 @@ guard_loop() {
       write_status
     fi
     hb=$((hb + 1))
-    sleep 0.5
+    if [ "$SCR_ON" = "1" ]; then sleep 0.5; else sleep 10; fi
   done
 
   rm -f "$PIDF"
@@ -684,6 +705,7 @@ case "$cmd" in
       d=$(dev_of "$p")
       [ -n "$d" ] || continue
       case " $NEVER " in *" $p "*) continue ;; esac
+      case " $DISKS " in *" $p "*) continue ;; esac
       en=0
       grep -qw "$p" "$CONF" 2>/dev/null && en=1
       ro=""
@@ -706,6 +728,7 @@ case "$cmd" in
       echo "# @ 前缀=只监测，> 前缀=整盘设备"
       for p in $list; do
         case "$p" in @*|'>'*) continue ;; esac
+        case " $DISKS " in *" $p "*) continue ;; esac
         echo "$p"
       done
       [ -n "$keep" ] && echo "$keep"
@@ -719,6 +742,8 @@ case "$cmd" in
     case "$feat" in
       chattr) if [ "$act" = "on" ]; then rm -f "$AF_DIR/no_chattr"; else : > "$AF_DIR/no_chattr"; fi ;;
       disks) if [ "$act" = "on" ]; then rm -f "$AF_DIR/no_disks"; else : > "$AF_DIR/no_disks"; fi ;;
+      sentinel) if [ "$act" = "on" ]; then rm -f "$AF_DIR/sentinel.off"; else : > "$AF_DIR/sentinel.off"; fi ;;
+      battery) if [ "$act" = "on" ]; then rm -f "$AF_DIR/always_on"; else : > "$AF_DIR/always_on"; fi ;;
       sentinel) if [ "$act" = "on" ]; then rm -f "$AF_DIR/sentinel.off"; else : > "$AF_DIR/sentinel.off"; fi ;;
       *) echo "unknown feature"; exit 1 ;;
     esac
