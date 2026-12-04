@@ -1,8 +1,12 @@
 #!/system/bin/sh
-# AntiFormat 脚本哨兵 v5
+# AntiFormat 脚本哨兵 v6
 # 覆盖：递归子目录、模块开机脚本、Base64(3层)/Hex转义/变量拼接还原、ELF 二进制、新增模块
-PATH=/system/bin:/system_ext/bin:/vendor/bin
+# 对外契约与 v5 一致：无参数调用、events.log 字段不变、退出码 0、allowlist.sha 格式不变。
+
+# ---- 环境：显式 PATH 防劫持，补回旧设备的 xbin ----
+PATH=/system/bin:/system_ext/bin:/vendor/bin:/system/xbin:$PATH
 export PATH
+umask 077
 
 AF_DIR=/data/adb/antiformat
 MOD_DIR=/data/adb/modules/antiformat
@@ -11,159 +15,311 @@ BASE=$AF_DIR/modules.baseline
 CURF=$AF_DIR/modules.cur
 LIST=$AF_DIR/sentinel.list
 REF=$AF_DIR/sentinel.ref
-mkdir -p "$QUAR" 2>/dev/null
+EVT=$AF_DIR/events.log
+CNT=$AF_DIR/violations.count
+LOCK=$AF_DIR/sentinel.lock
 
-now=$(date +%s)
-lastf=$AF_DIR/sentinel.last
+[ -d /data/adb ] || exit 0
+mkdir -p "$QUAR" 2>/dev/null || exit 0
+
+# ---- 并发互斥：watcher 与 cron 同时触发时，避免重复隔离与计数丢更新 ----
+if ! mkdir "$LOCK" 2>/dev/null; then
+  _p=$(cat "$LOCK/pid" 2>/dev/null)
+  if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; then
+    exit 0
+  fi
+  # 无 pid 说明持有者刚 mkdir 完还没写 pid，只有"老锁"才允许抢占；
+  # 无条件 rm -rf 会把别人刚建的锁删掉，两个实例于是同时扫描
+  if [ -n "$_p" ] || [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+    rm -rf "$LOCK" 2>/dev/null
+    mkdir "$LOCK" 2>/dev/null || exit 0
+  else
+    exit 0
+  fi
+fi
+echo $$ >"$LOCK/pid" 2>/dev/null
+trap 'rm -rf "$LOCK" 2>/dev/null' EXIT
+trap 'rm -rf "$LOCK" 2>/dev/null; exit 0' INT TERM HUP
+
+# ---- 节流：文件内容必须是纯数字，否则算术展开会直接报错中断 ----
+now=$(date +%s 2>/dev/null)
+case "$now" in ''|*[!0-9]*) now=0 ;; esac
 last=0
-[ -f "$lastf" ] && last=$(cat "$lastf" 2>/dev/null)
-[ $((now - last)) -lt 8 ] && exit 0
-echo "$now" > "$lastf"
+[ -f "$AF_DIR/sentinel.last" ] && last=$(cat "$AF_DIR/sentinel.last" 2>/dev/null)
+case "$last" in ''|*[!0-9]*) last=0 ;; esac
+if [ "$now" -gt 0 ]; then
+  if [ "$1" != "--force" ] && [ $((now - last)) -lt 8 ]; then
+    exit 0
+  fi
+  echo "$now" >"$AF_DIR/sentinel.last" 2>/dev/null
+fi
+[ "$now" -gt 0 ] || now=1
 
-PAT='dd[^#]*/dev/block|mkfs|mke2fs|wipefs|blockdev[^#]*setrw|fastboot[^#]*(erase|flash|-w)|format[^#]*by-name'
+# ---- 时基：touch -d "@epoch" 在 toybox 上不可靠，失败必须降级 ----
+# v5 的兜底是 `touch "$REF"`，等于把参照时间设成"现在"，-newer 之后几乎扫不到任何文件。
+WIN=600
+REF_OK=0
+if touch -d "@$((now - WIN))" "$REF" 2>/dev/null; then
+  REF_OK=1
+else
+  _ts=$(date -d "@$((now - WIN))" '+%Y%m%d%H%M.%S' 2>/dev/null)
+  if [ -n "$_ts" ] && touch -t "$_ts" "$REF" 2>/dev/null; then REF_OK=1; fi
+fi
+
+# ---- 强特征：命中即处置。要求出现在命令位置，避免 add / middle 之类子串误报 ----
+# 位置类包含引号：解码后的内容常是 printf "dd if=..." 这种带引号形态
+POS="(^|[;&|({[:space:]\"'])"
+P1="${POS}dd[[:space:]][^#]*/dev/(block|by-name)"
+P2="${POS}(mkfs(\.[a-z0-9]+)?|mke2fs|wipefs)[[:space:]][^#]*/dev/(block|by-name)"
+P3="${POS}blockdev[[:space:]][^#]*--setrw"
+P4="${POS}fastboot[[:space:]][^#]*(erase|flash|-w)([[:space:]]|$)"
+P5="${POS}(sgdisk|parted)[[:space:]][^#]*/dev/block"
+P6="${POS}format[[:space:]][^#]*by-name"
+
+match_strong() { grep -qiE -e "$P1" -e "$P2" -e "$P3" -e "$P4" -e "$P5" -e "$P6" 2>/dev/null; }
+# 弱特征：只告警不删除（format...by-name 在正常脚本里也常见）
+match_weak()   { grep -qiE -e 'format[^#]*by-name' -e 'dd[^#]*/dev/block' 2>/dev/null; }
+
+json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+
+log_event() {
+  printf '{"ts":"%s","type":"%s","detail":"%s","action":"%s"}\n' \
+    "$(date '+%m-%d %H:%M:%S')" "$1" "$(json_escape "$2")" "$3" >>"$EVT" 2>/dev/null
+}
+
+notify() {
+  command -v cmd >/dev/null 2>&1 || return 0
+  cmd notification post -S bigtext -t "$1" antiformat "$2" >/dev/null 2>&1
+}
+
+bump() {
+  _n=$(cat "$CNT" 2>/dev/null)
+  case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+  echo $((_n + 1)) >"$CNT" 2>/dev/null
+}
 
 is_allowed() {
   [ -f "$AF_DIR/allowlist.sha" ] || return 1
-  h=$(sha256sum "$1" 2>/dev/null | cut -d' ' -f1)
-  [ -n "$h" ] || return 1
-  grep -q "^$h " "$AF_DIR/allowlist.sha" 2>/dev/null && return 0
-  return 1
+  _h=$(sha256sum "$1" 2>/dev/null | cut -d' ' -f1)
+  [ -n "$_h" ] || return 1
+  grep -q "^$_h" "$AF_DIR/allowlist.sha" 2>/dev/null
 }
 
-quarantine() {
-  f=$1
-  [ -f "$f" ] || return 0
-  is_allowed "$f" && return 0
-  dst="$QUAR/$(basename "$f").$now"
-  cp "$f" "$dst" 2>/dev/null
-  chmod 000 "$dst" 2>/dev/null
-  rm -f "$f" 2>/dev/null
+# 能否被执行：自启目录、可执行位、shebang、或无扩展名的文本
+is_script() {
+  case "$1" in
+    /data/adb/service.d/*|/data/adb/post-fs-data.d/*|/data/adb/modules_update/*) return 0 ;;
+  esac
+  [ -x "$1" ] && return 0
+  [ "$(head -c 2 "$1" 2>/dev/null)" = "#!" ] && return 0
+  case "${1##*/}" in
+    *.*) return 1 ;;
+  esac
+  return 0
+}
 
-  n=$(cat "$AF_DIR/violations.count" 2>/dev/null || echo 0)
-  echo $((n + 1)) > "$AF_DIR/violations.count"
-  printf '{"ts":"%s","type":"malicious_script","detail":"%s","action":"quarantine"}\n' \
-    "$(date '+%m-%d %H:%M:%S')" "$f" >> "$AF_DIR/events.log"
-  cmd notification post -S bigtext -t "AntiFormat 拦截" antiformat \
-    "发现疑似格机脚本并已隔离：$f" >/dev/null 2>&1
-
-  for pd in /proc/[0-9]*; do
-    read -r cl < "$pd/cmdline" 2>/dev/null
-    case "$cl" in *"$f"*) kill -9 "${pd#/proc/}" 2>/dev/null ;; esac
+kill_holders() {
+  _t=$1
+  for _pd in /proc/[0-9]*; do
+    _pid=${_pd#/proc/}
+    case "$_pid" in ''|*[!0-9]*) continue ;; esac
+    [ "$_pid" = "$$" ] && continue
+    [ "$_pid" = "1" ] && continue
+    # cmdline 以 NUL 分隔：read 只能拿到 argv[0]，必须先转换再整行精确匹配
+    # 重定向失败由 shell 报错（不受命令自身 2>/dev/null 约束），故整组一起静默
+    { tr '\000' '\n' <"$_pd/cmdline"; } 2>/dev/null | grep -qxF -- "$_t" 2>/dev/null \
+      && kill -9 "$_pid" 2>/dev/null
   done
 }
 
-# Base64：最多递归解 3 层
+quarantine() {
+  _f=$1
+  [ -f "$_f" ] || return 0
+  is_allowed "$_f" && { log_event malicious_script "$_f" allowlisted; return 0; }
+
+  _key=$(printf '%s' "$_f" | tr '/ ' '__')
+  _dst="$QUAR/$_key.$now"
+  # 同分区优先 mv（原子、不拷贝）；跨分区退回 cp，且 cp 失败绝不删原文件
+  if ! mv -f "$_f" "$_dst" 2>/dev/null; then
+    if cp -p "$_f" "$_dst" 2>/dev/null; then
+      rm -f "$_f" 2>/dev/null
+    else
+      # 文件已被另一实例处理掉时不算失败，别写一条误导性的 warn
+      [ -f "$_f" ] && log_event malicious_script "$_f" warn
+      return 1
+    fi
+  fi
+  chmod 600 "$_dst" 2>/dev/null
+  bump
+  log_event malicious_script "$_f" quarantine
+  notify "AntiFormat 拦截" "发现疑似格机脚本并已隔离：$_f"
+  kill_holders "$_f"
+}
+
+handle_hit() {
+  if is_script "$1"; then quarantine "$1"; else log_event malicious_script "$1" warn; fi
+}
+
+# Base64：最多递归解 3 层；解码后只剩"看起来还是 base64"不再作为判据（纯误报源）
 b64_check() {
   f=$1
-  for s in $(grep -oE '[A-Za-z0-9+/]{24,}={0,2}' "$f" 2>/dev/null | head -5); do
+  for s in $(grep -oE '[A-Za-z0-9+/]{24,}={0,2}' "$f" 2>/dev/null | head -3); do
+    [ ${#s} -le 2048 ] || continue
     out=$s
     i=0
-    while [ $i -lt 4 ]; do
-      out=$(printf '%s' "$out" | base64 -d 2>/dev/null)
+    while [ "$i" -lt 3 ]; do
+      out=$(printf '%s' "$out" | base64 -d 2>/dev/null | tr -d '\0')
       [ -n "$out" ] || break
-      printf '%s' "$out" | grep -qiE "$PAT" 2>/dev/null && return 0
+      printf '%s' "$out" | match_strong && return 0
       case "$out" in
         *[!A-Za-z0-9+/=]*) break ;;
       esac
       i=$((i + 1))
     done
-    if [ -n "$out" ] && [ ${#out} -ge 32 ]; then
-      case "$out" in
-        *[!A-Za-z0-9+/=]*) ;;
-        *) return 0 ;;
-      esac
-    fi
   done
   return 1
 }
 
-dyn_exec_check() {
-  f=$1
-  grep -qiE '(base64[^|]*-d|xxd[^|]*-r)[^#]*\|[[:space:]]*(sh|bash|dash|ash|mksh)' "$f" 2>/dev/null && return 0
-  grep -qiE 'eval[^#]*($(|base64|xxd)' "$f" 2>/dev/null && return 0
-  return 1
+# \x64\x64 -> dd：mksh 的 printf %b 不保证支持 \x，改用 awk 按字节解码
+hex_decode() {
+  printf '%s' "$1" | awk '
+    function hv(c,   t) { t = "0123456789abcdef"; return index(t, tolower(c)) - 1 }
+    {
+      s = $0; out = ""
+      while (match(s, /\\x[0-9a-fA-F][0-9a-fA-F]/)) {
+        out = out substr(s, 1, RSTART - 1) \
+              sprintf("%c", hv(substr(s, RSTART + 2, 1)) * 16 + hv(substr(s, RSTART + 3, 1)))
+        s = substr(s, RSTART + 4)
+      }
+      printf "%s%s", out, s
+    }'
 }
 
-# Hex 转义：\x64\x64... 还原后匹配
 hex_check() {
   f=$1
-  n=$(grep -oE '\\x[0-9a-fA-F]{2}' "$f" 2>/dev/null | wc -l)
-  [ "$n" -ge 4 ] || return 1
-  s=$(grep -oE '(\\x[0-9a-fA-F]{2})+' "$f" 2>/dev/null | head -1)
-  out=$(printf "%b" "$s" 2>/dev/null)
-  [ -n "$out" ] || return 1
-  printf '%s' "$out" | grep -qiE "$PAT" 2>/dev/null && return 0
-  return 1
+  grep -q '\\x[0-9a-fA-F][0-9a-fA-F]' "$f" 2>/dev/null || return 1
+  # 必须整行解码：只取连续 \xHH 段会丢掉后面的明文路径，dd + /dev/block 就被拆开漏判
+  dec=$(grep -m3 -E '\\x[0-9a-fA-F][0-9a-fA-F]' "$f" 2>/dev/null | while IFS= read -r _l; do
+    hex_decode "$_l"
+    printf '\n'
+  done)
+  [ -n "$dec" ] || return 1
+  printf '%s' "$dec" | match_strong
 }
 
-# 变量拼接：收集赋值后做字面展开
+# 变量拼接：一次 awk 展开全部赋值（含 ${k} 形式，去掉包裹引号）
 var_expand_check() {
   f=$1
-  assigns=$(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=[^ ;|&]{1,30}$' "$f" 2>/dev/null | head -10)
+  assigns=$(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=[^ ;|&]{1,40}$' "$f" 2>/dev/null | head -8)
   [ -n "$assigns" ] || return 1
-  tmp=$AF_DIR/expand.$$
-  cp "$f" "$tmp" 2>/dev/null
-  while IFS='=' read -r k v; do
-    [ -n "$k" ] || continue
-    awk -v pat="$k" -v rep="$v" '{ out=""; s=$0; while ((i=index(s, "$" pat)) > 0) { out = out substr(s, 1, i-1) rep; s = substr(s, i + 1 + length(pat)) } print out s }' "$tmp" > "$tmp.2" 2>/dev/null && mv "$tmp.2" "$tmp"
-  done <<EOF
-$assigns
-EOF
-  if grep -qiE "$PAT" "$tmp" 2>/dev/null; then
-    rm -f "$tmp"
-    return 0
+  tmp=$AF_DIR/.expand.$$
+  if awk -v list="$assigns" '
+    function esc(s) { gsub(/[\\&]/, "\\\\&", s); return s }
+    BEGIN {
+      n = split(list, a, "\n")
+      for (i = 1; i <= n; i++) {
+        p = index(a[i], "=")
+        if (p > 1) {
+          k = substr(a[i], 1, p - 1)
+          v = substr(a[i], p + 1)
+          gsub(/^["\047]|["\047]$/, "", v)
+          if (v != "") kv[k] = esc(v)
+        }
+      }
+    }
+    {
+      line = $0
+      for (k in kv) {
+        gsub("\\$\\{" k "\\}", kv[k], line)
+        # mawk/busybox awk 的 gsub 不支持 \1 反向引用，必须手工保留分隔符
+        guard = 0
+        while (match(line, "\\$" k "([^A-Za-z0-9_]|$)") && guard++ < 20) {
+          tail = substr(line, RSTART + length(k) + 1, RLENGTH - length(k) - 1)
+          line = substr(line, 1, RSTART - 1) kv[k] tail substr(line, RSTART + RLENGTH)
+        }
+      }
+      print line
+    }' "$f" >"$tmp" 2>/dev/null; then
+    if match_strong <"$tmp"; then rm -f "$tmp"; return 0; fi
   fi
   rm -f "$tmp"
   return 1
 }
 
-touch -d "@$((now - 600))" "$REF" 2>/dev/null || touch "$REF"
+# 单次 grep 合并全部正则：干净文件（绝大多数）只付一次 fork
+any_hit() {
+  grep -qiE -e "$P1" -e "$P2" -e "$P3" -e "$P4" -e "$P5" -e "$P6" \
+    -e 'format[^#]*by-name' -e 'dd[^#]*/dev/block' \
+    -e 'eval[^#]*(\$\(|base64|xxd|curl|wget)' \
+    -e '(base64|xxd)[^|]*(-d|-r)[^#]*\|[[:space:]]*(sh|bash|dash|ash|mksh)' 2>/dev/null
+}
 
-for dir in /data/local/tmp /sdcard/Download /data/adb/service.d /data/adb/post-fs-data.d /data/adb/modules; do
-  [ -d "$dir" ] || continue
-  /system/bin/find "$dir" -type f -newer "$REF" 2>/dev/null > "$LIST"
-  [ -s "$LIST" ] || continue
-  while read -r f; do
+# 逐文件处理；$1=1 表示允许做解码/重写（仅小文件）
+scan_list() {
+  _deep=$1
+  while IFS= read -r f; do
     [ -f "$f" ] || continue
     case "$f" in
-      "$MOD_DIR"/*) continue ;;
-      *.log|*.err|*.out|*.txt|*.json|*.xml|*.apk|*.zip|*.img|*.jpg|*.png|*.webp|*.mp4|*.mp3|*.gif) continue ;;
+      "$MOD_DIR"/*|"$AF_DIR"/*) continue ;;
     esac
-    magic=$(head -c 4 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')
-    if [ "$magic" = "7f454c46" ]; then
-      if [ -x "$f" ]; then quarantine "$f"; fi
+    is_allowed "$f" && continue
+
+    # 一次 od 同时完成 ELF 判定与二进制判定（前 256 字节，单行输出免去 tr）
+    hdr=$(od -An -v -tx1 -w256 -N 256 "$f" 2>/dev/null)
+    case "${hdr# }" in
+      "7f 45 4c 46 "*) [ -x "$f" ] && quarantine "$f"; continue ;;
+    esac
+    case " $hdr " in *" 00 "*) continue ;; esac
+
+    if any_hit <"$f"; then
+      if match_strong <"$f"; then handle_hit "$f"; continue; fi
+      if match_weak <"$f"; then log_event malicious_script "$f" warn; continue; fi
+      handle_hit "$f"          # 命中 dyn_exec 这类动态执行特征
       continue
     fi
 
-    sz=$(stat -c %s "$f" 2>/dev/null)
-    [ -n "$sz" ] && [ "$sz" -gt 262144 ] && continue
-
-    # ELF 二进制：不该出现在数据目录的可执行程序
-    magic=$(head -c 4 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')
-    if [ "$magic" = "7f454c46" ]; then
-      [ -x "$f" ] && quarantine "$f"
-      continue
+    # 解码/重写类检查有成本：只对小文件、且有可解码特征时进行
+    [ "$_deep" = "1" ] || continue
+    grep -qE '([A-Za-z0-9+/]{24,})|(\\x[0-9a-fA-F]{2})|(^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*=)' "$f" 2>/dev/null || continue
+    if b64_check "$f" || hex_check "$f" || var_expand_check "$f"; then
+      handle_hit "$f"
     fi
+  done <"$LIST"
+}
 
-    if grep -qiE "$PAT" "$f" 2>/dev/null || b64_check "$f" || hex_check "$f" || var_expand_check "$f" || dyn_exec_check "$f"; then
-      quarantine "$f"
-    fi
-  done < "$LIST"
+for dir in /data/local/tmp /sdcard/Download /data/adb/service.d \
+           /data/adb/post-fs-data.d /data/adb/modules /data/adb/modules_update; do
+  [ -d "$dir" ] || continue
+  # 用 -size 在 find 侧分流，避免每个文件都 fork 一次 stat
+  if [ "$REF_OK" = "1" ]; then
+    find "$dir" -xdev -type f -newer "$REF" -size -262145c 2>/dev/null >"$LIST"
+  else
+    find "$dir" -xdev -type f -mmin -15 -size -262145c 2>/dev/null >"$LIST"
+  fi
+  [ -s "$LIST" ] && scan_list 1
+
+  if [ "$REF_OK" = "1" ]; then
+    find "$dir" -xdev -type f -newer "$REF" -size +262144c 2>/dev/null >"$LIST"
+  else
+    find "$dir" -xdev -type f -mmin -15 -size +262144c 2>/dev/null >"$LIST"
+  fi
+  [ -s "$LIST" ] && scan_list 0
 done
 
-# 新增 root 模块告警
+# ---- 新增 root 模块：批量合成一条通知，避免装多个模块时连弹 ----
 if [ -d /data/adb/modules ]; then
-  ls /data/adb/modules 2>/dev/null | sort > "$CURF"
-  if [ -f "$BASE" ]; then
-    newm=$(comm -13 "$BASE" "$CURF" 2>/dev/null)
+  LC_ALL=C ls -A /data/adb/modules 2>/dev/null | LC_ALL=C sort >"$CURF"
+  if [ -s "$BASE" ]; then
+    newm=$(LC_ALL=C comm -13 "$BASE" "$CURF" 2>/dev/null)
     if [ -n "$newm" ]; then
       for m in $newm; do
-        printf '{"ts":"%s","type":"new_module","detail":"%s","action":"warn"}\n' \
-          "$(date '+%m-%d %H:%M:%S')" "$m" >> "$AF_DIR/events.log"
+        log_event new_module "$m" warn
       done
-      cmd notification post -S bigtext -t "AntiFormat 提醒" antiformat \
-        "检测到新的 root 模块：$(echo $newm)" >/dev/null 2>&1
+      notify "AntiFormat 提醒" "检测到新的 root 模块：$(printf '%s' "$newm" | tr '\n' ' ')"
     fi
   fi
-  cp "$CURF" "$BASE" 2>/dev/null
+  # 只有拿到非空列表才更新基线，否则 ls 失败会把基线清空、下次全量误报"新模块"
+  [ -s "$CURF" ] && cp -f "$CURF" "$BASE" 2>/dev/null
 fi
+
+exit 0
