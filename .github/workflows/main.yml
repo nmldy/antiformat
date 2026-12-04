@@ -1,0 +1,123 @@
+name: Build Module ZIP
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 从 module.prop 取 id / version 生成文件名，并校验安装必需字段
+      - name: Read module.prop
+        id: meta
+        run: |
+          set -euo pipefail
+          prop=module/module.prop
+          [ -f "$prop" ] || { echo "::error file=$prop::找不到 module.prop"; exit 1; }
+
+          for k in id name version versionCode; do
+            grep -q "^$k=" "$prop" || { echo "::error file=$prop::缺少必填字段 $k"; exit 1; }
+          done
+
+          id=$(sed -n 's/^id=//p' "$prop" | head -1 | tr -d '\r')
+          ver=$(sed -n 's/^version=//p' "$prop" | head -1 | tr -d '\r')
+          # 去掉可能混入路径分隔符的字符，避免产物名变成子目录
+          id=$(printf '%s' "$id" | tr '/ ' '__')
+          ver=$(printf '%s' "$ver" | tr '/ ' '__')
+
+          echo "id=$id"       >> "$GITHUB_OUTPUT"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "zip=${id}-${ver}.zip" >> "$GITHUB_OUTPUT"
+          echo "构建 $id $ver"
+
+      # 关键：Magisk/KernelSU 要求 module.prop 位于 ZIP 根目录。
+      # 直接 `zip -r out.zip module` 会把整个 module/ 塞进去，管理器会装到
+      # /data/adb/modules/module/ 下、或直接判定为非模块包，所以先搬到临时目录再打包。
+      - name: Stage files
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/module-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp -a module/. "$stage/"
+
+          # 仓库里的开发期残留不进安装包
+          rm -rf "$stage/.git" "$stage/.github" "$stage/.gitignore" \
+                 "$stage/.gitattributes" "$stage/__MACOSX"
+          find "$stage" -name '.DS_Store' -delete 2>/dev/null || true
+          find "$stage" -name '*.log'       -delete 2>/dev/null || true
+
+          # 在 Windows 上编辑过的脚本会带 CRLF，刷进设备后首行解释器带 \r 直接报
+          # "bad interpreter"。二进制文件用 grep -I 排除，只处理文本。
+          find "$stage" -type f \( -name '*.sh' -o -path "$stage/bin/*" \) | while IFS= read -r f; do
+            if grep -Iq . "$f" && grep -q $'\r' "$f"; then
+              sed -i 's/\r$//' "$f"
+              echo "CRLF -> LF: ${f#"$stage"/}"
+            fi
+          done
+
+          # 权限必须随 ZIP 带走：post-fs-data.sh / service.sh / bin/* 需要可执行位
+          find "$stage" -type f \( -name '*.sh' -o -path "$stage/bin/*" \) -exec chmod 755 {} +
+          find "$stage" -type d -exec chmod 755 {} +
+
+      - name: Build zip
+        run: |
+          set -euo pipefail
+          zip="${{ steps.meta.outputs.zip }}"
+          rm -f "$zip"
+          cd "$RUNNER_TEMP/module-stage"
+          zip -r -9 -q "$GITHUB_WORKSPACE/$zip" . \
+            -x '.*' '*/.*' '*.log' '__MACOSX/*'
+          ls -lh "$GITHUB_WORKSPACE/$zip"
+
+      # 布局错了就在 CI 里失败，别等到用户刷机才报 "模块安装失败"
+      - name: Verify layout
+        run: |
+          set -euo pipefail
+          zip="${{ steps.meta.outputs.zip }}"
+
+          unzip -Z1 "$zip" | grep -qx 'module.prop' \
+            || { echo "::error::module.prop 不在 ZIP 根目录，管理器无法识别"; unzip -Z1 "$zip"; exit 1; }
+
+          if unzip -Z1 "$zip" | grep -q '^module/'; then
+            echo "::error::ZIP 里多出一层 module/ 目录"; exit 1
+          fi
+
+          echo "--- 内容清单 ---"
+          unzip -Z1 "$zip" | sed 's/^/  /'
+          echo "--- 权限 ---"
+          unzip -Z "$zip" | grep -E '^[-d][rwx-]{9}' | awk '{print "  " $1, $NF}'
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.id }}-${{ steps.meta.outputs.version }}
+          path: ${{ steps.meta.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 30
+
+      # 打 tag（v1.5.0 之类）时自动发 Release；已存在则覆盖同名附件
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          zip="${{ steps.meta.outputs.zip }}"
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$zip" --clobber
+          else
+            gh release create "$tag" "$zip" --title "$tag" --generate-notes
+          fi
