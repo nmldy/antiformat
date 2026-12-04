@@ -179,8 +179,10 @@ classify_part() {
 load_parts() {
   PARTS=""; WATCH=""; DISKS=""; CONF_ON=""; CONF_OFF=""
   if [ -f "$CONF" ]; then
-    while read -r line; do
-      case "$line" in ''|\#*) continue ;; esac
+    while IFS= read -r line; do
+      # 行内注释：v1.5.1 只跳过整行 # 开头的，"@metadata # boot_a 别锁" 里的
+      # boot_a 会被当成启用项，注释写什么就改什么。这里先截断再分词。
+      line=${line%%#*}
       for p in $line; do
         case "$p" in
           @*) WATCH="$WATCH ${p#@}" ;;
@@ -208,6 +210,18 @@ load_parts() {
     case " $WATCH " in *" $q "*) ;; *) WATCH="$WATCH $q" ;; esac
   done
   PARTS=$(echo $PARTS); WATCH=$(echo $WATCH); DISKS=$(echo $DISKS)
+}
+
+# 判断整盘上是否挂着 by-name 分区（sda/sda1、mmcblk0/mmcblk0p21），是则为内部主盘
+disk_is_internal() {
+  _dk=$1
+  for _dl in /dev/block/by-name/*; do
+    _dr=$(readlink -f "$_dl" 2>/dev/null)
+    case "$_dr" in
+      "/dev/block/$_dk"[0-9]*|"/dev/block/$_dk"p[0-9]*) return 0 ;;
+    esac
+  done
+  return 1
 }
 
 dev_of() {
@@ -280,10 +294,20 @@ lock_all() {
       DMAP="$DMAP $p:$d"
     fi
   done
-  for d in $DISKS; do
-    [ -f "$AF_DIR/no_disks" ] && continue
-    $BLK --setro "/dev/block/$d" 2>/dev/null && DISK_LOCKED=$((DISK_LOCKED + 1))
-  done
+  if [ ! -f "$AF_DIR/no_disks" ]; then
+    for d in $DISKS; do
+      # 内部主盘承载 userdata（by-name/userdata -> sda12）。把整盘设 ro 会让 /data
+      # 立即 EROFS，系统当场崩溃且无法自救，收益为 0（分区级已覆盖），故直接拒绝。
+      if disk_is_internal "$d"; then
+        log_event "disk_skip" "$d|internal" "warn"
+        if throttle "disk.$d"; then
+          notify "已跳过对内部磁盘 $d 的整盘只读（会连带锁死 /data）"
+        fi
+        continue
+      fi
+      $BLK --setro "/dev/block/$d" 2>/dev/null && DISK_LOCKED=$((DISK_LOCKED + 1))
+    done
+  fi
   SKIPPED=$(echo $SKIPPED)
 }
 
@@ -507,7 +531,7 @@ write_status() {
     echo "  \"guard\":{\"state\":\"$state\",\"pid\":${pid:-0},\"watchdog\":${wpid:-0},\"watchdog_alive\":$wstate,\"uptime\":$up,\"heartbeat\":$now},"
     echo "  \"device\":{\"model\":\"$model\",\"slot\":\"${slot#_}\",\"bootloader_locked\":$([ "$locked" = "1" ] && echo true || echo false),\"verified_boot\":\"$vbs\"},"
     echo "  \"lock\":{\"locked\":$lk,\"total\":$tot,\"watch\":$wl,\"disks\":$dl,\"partitions\":[$plist]},"
-    echo "  \"features\":{\"sentinel\":$sentinel,\"chattr\":$chat,\"disks\":$dsk,\"battery\":$bat},"
+  echo "  \"features\":{\"sentinel\":$sentinel,\"chattr\":$chat,\"disks\":$dsk,\"battery\":$bat},"
     echo "  \"sentinel\":{\"enabled\":$sentinel},"
     echo "  \"integrity\":{\"config_changed\":$CONFIG_CHANGED,\"tool_hijack\":$TOOL_HIJACK},"
     td=$(date +%Y%m%d)
