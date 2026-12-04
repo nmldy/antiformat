@@ -18,6 +18,11 @@ VIOLF=$AF_DIR/violations.count
 QUAR=$AF_DIR/quarantine
 APPDIR=/sdcard/Android/data/com.garnet.antiformat/files
 SELF=$(readlink -f "$0" 2>/dev/null)
+[ -n "$SELF" ] || SELF=$0
+case "$SELF" in
+  /*) ;;
+  *) SELF=$MOD_DIR/bin/antiformat ;;
+esac
 VERSION=2.2
 AFCTL=/data/local/tmp/afctl
 BLK=/system/bin/blockdev
@@ -43,12 +48,18 @@ PARTS=""
 WATCH=""
 DISKS=""
 DISK_LOCKED=0
+DMAP=" "
 
 mkdir -p "$AF_DIR"
 [ -f "$VIOLF" ] || echo 0 > "$VIOLF"
 [ -f "$EVENTS" ] || : > "$EVENTS"
 
 now_s() { date +%s; }
+
+# cmdline 以 NUL 分隔：`read` 只能取到 argv[0]，需要整条命令行时必须转成空格
+cmdline_of() {
+  { tr '\000' ' ' < "/proc/$1/cmdline"; } 2>/dev/null
+}
 
 is_whitelisted() {
   case " $WL " in *" $1 "*) return 0 ;; esac
@@ -62,8 +73,10 @@ log_event() {
   ts=$(date '+%m-%d %H:%M:%S')
   printf '{"ts":"%s","type":"%s","detail":"%s","action":"%s"}\n' \
     "$ts" "$1" "$(echo "$2" | tr '"' "'")" "$3" >> "$EVENTS"
-  if [ "$(wc -l < "$EVENTS")" -gt 400 ]; then
+  # 单行 <<PIPE_BUF 的追加是原子的；滚动才需要互斥，抢不到锁就下次再滚
+  if [ "$(wc -l < "$EVENTS")" -gt 400 ] && mkdir "$AF_DIR/.rot" 2>/dev/null; then
     tail -n 300 "$EVENTS" > "$EVENTS.tmp" && mv "$EVENTS.tmp" "$EVENTS"
+    rmdir "$AF_DIR/.rot" 2>/dev/null
   fi
 }
 
@@ -73,10 +86,12 @@ notify() {
 
 bump_violation() {
   n=$(cat "$VIOLF" 2>/dev/null || echo 0)
+  case "$n" in ''|*[!0-9]*) n=0 ;; esac
   echo $((n + 1)) > "$VIOLF"
   d=$(date +%Y%m%d)
   vd=$(cat "$AF_DIR/violations.day" 2>/dev/null)
   case "$vd" in "$d "*) c=${vd#* } ;; *) c=0 ;; esac
+  case "$c" in ''|*[!0-9]*) c=0 ;; esac
   echo "$d $((c + 1))" > "$AF_DIR/violations.day"
 }
 
@@ -84,6 +99,7 @@ throttle() {
   f="$AF_DIR/th.$1"
   t=0
   [ -f "$f" ] && t=$(cat "$f" 2>/dev/null)
+  case "$t" in ''|*[!0-9]*) t=0 ;; esac
   n=$(now_s)
   [ $((n - t)) -lt 60 ] && return 1
   echo "$n" > "$f"
@@ -114,6 +130,12 @@ preflight() {
     TOOL_HIJACK=1
     log_event "afctl_changed" "hash mismatch" "warn"
     notify "底层控制工具被替换，已回退系统命令"
+  fi
+  # 底层工具缺失时不能静默 fail-open：锁定会全部失败但界面仍显示"运行中"
+  if [ ! -x "$BLK" ]; then
+    TOOL_HIJACK=1
+    log_event "tool_hijack" "missing:$BLK" "warn"
+    notify "未找到可用的 blockdev，分区只读保护无法生效"
   fi
   olds=$(cat "$AF_DIR/conf.sig" 2>/dev/null)
   nows=$(cat "$SECRET" "$CONF" 2>/dev/null | sha256sum | cut -d' ' -f1)
@@ -189,6 +211,13 @@ load_parts() {
 }
 
 dev_of() {
+  case "$DMAP " in
+    *" $1:"*)
+      _x=${DMAP#*" $1:"}
+      echo "${_x%% *}"
+      return 0
+      ;;
+  esac
   readlink -f "/dev/block/by-name/$1" 2>/dev/null | sed -n 's|.*/||p'
 }
 
@@ -198,30 +227,38 @@ part_of_dev() {
 }
 
 collect_writers() {
-  timeout 4 /system/bin/ls -l /proc/[0-9]*/fd 2>/dev/null | awk '
+  if command -v timeout >/dev/null 2>&1; then
+    _ls="timeout 4 /system/bin/ls"
+  else
+    _ls=/system/bin/ls
+  fi
+  $_ls -l /proc/[0-9]*/fd 2>/dev/null | awk '
     /^\/proc\/[0-9]+\/fd:/{n=split($0,a,"/"); pid=a[3]; next}
     /-> \/dev\/block\//{print pid"|"$(NF-2)"|"$NF}' | while IFS='|' read -r pid fd tgt; do
     [ -n "$pid" ] || continue
     fl=""
-    read -r _ _ fl < "/proc/$pid/fdinfo/$fd" 2>/dev/null
+    # fdinfo 第一行是 pos:，flags 在第二行；只 read 一次会永远拿到空值（旧版即因此完全失效）
+    { read -r _ln1; read -r _ln2 fl; } < "/proc/$pid/fdinfo/$fd" 2>/dev/null
+    fl=${fl#flags:}
+    fl=$(printf '%s' "$fl" | tr -d ' \t')
     [ -n "$fl" ] || continue
     last=${fl#"${fl%?}"}
     case "$last" in 1|2|3) ;; *) continue ;; esac
     comm=""
-    read -r comm < "/proc/$pid/comm" 2>/dev/null
+    { read -r comm < "/proc/$pid/comm"; } 2>/dev/null
     echo "$pid|$comm|$tgt"
   done
 }
 
 read_sectors() {
   RS_W=0; RS_D=0
-  read -r _1 _2 _3 _4 _5 _6 RS_W _8 _9 _10 _11 _12 _13 RS_D _15 < "/sys/class/block/$1/stat" 2>/dev/null
+  { read -r _1 _2 _3 _4 _5 _6 RS_W _8 _9 _10 _11 _12 _13 RS_D _15 < "/sys/class/block/$1/stat"; } 2>/dev/null
   [ -n "$RS_W" ] || RS_W=0
   [ -n "$RS_D" ] || RS_D=0
 }
 
 lock_all() {
-  LOCKED=0; TOTAL=0; SKIPPED=""
+  LOCKED=0; TOTAL=0; SKIPPED=""; DISK_LOCKED=0; DMAP=" "
   : > "$DEVMAP"
   collect_writers > "$AF_DIR/busy.tmp" 2>/dev/null
   busy_devs=""
@@ -240,6 +277,7 @@ lock_all() {
     if $BLK --setro "/dev/block/by-name/$p" 2>/dev/null; then
       LOCKED=$((LOCKED + 1))
       echo "$d $p" >> "$DEVMAP"
+      DMAP="$DMAP $p:$d"
     fi
   done
   for d in $DISKS; do
@@ -264,6 +302,10 @@ unlock_all() {
 handle_writer() {
   pid=$1; comm=$2; part=$3; reason=$4
   bump_violation
+  if [ "$AF_DRY" = "1" ]; then
+    log_event "write_blocked" "$part|$comm|pid=$pid|$reason|dry" "warn"
+    return 0
+  fi
   log_event "write_blocked" "$part|$comm|pid=$pid|$reason" "kill"
   notify "$part 被 $comm (pid $pid) 尝试写入，已终止"
   kill -9 "$pid" 2>/dev/null
@@ -279,15 +321,23 @@ hunt_kill() {
     pid=${d#/proc/}
     [ "$pid" = "$self" ] && continue
     [ "$pid" = "1" ] && continue
-    read -r cmd < "$d/cmdline" 2>/dev/null
+    { read -r cmd < "$d/cmdline"; } 2>/dev/null
     [ -n "$cmd" ] || continue
     case "$cmd" in *antiformat*) continue ;; esac
     case "$cmd" in
       *dd*|*mkfs*|*mke2fs*|*wipefs*|*blockdev*|*fastboot*|*format*|*fdisk*|*sgdisk*|*blkdiscard*|*trim*) ;;
+      sh|ash|mksh|bash|dash|busybox|*/sh|*/ash|*/mksh|*/bash|*/dash|*/busybox)
+        # 解释器本身看不出意图，再看完整命令行（仅对解释器付一次 fork）
+        cmd=$(cmdline_of "$pid")
+        case "$cmd" in
+          *dd[[:space:]]*|*mkfs*|*mke2fs*|*wipefs*|*blockdev*|*blkdiscard*|*format*) ;;
+          *) continue ;;
+        esac
+        ;;
       *) continue ;;
     esac
     comm=""
-    read -r comm < "$d/comm" 2>/dev/null
+    { read -r comm < "$d/comm"; } 2>/dev/null
     is_whitelisted "$comm" && continue
     hit=""
     for f in "$d"/fd/*; do
@@ -314,7 +364,7 @@ sweep_writers() {
 
 sentinel_scan() {
   [ -f "$AF_DIR/sentinel.off" ] && return 0
-  [ -x "$MOD_DIR/bin/af-sentinel" ] && /system/bin/sh "$MOD_DIR/bin/af-sentinel"
+  [ -f "$MOD_DIR/bin/af-sentinel" ] && /system/bin/sh "$MOD_DIR/bin/af-sentinel"
 }
 
 baseline_sectors() {
@@ -341,15 +391,18 @@ check_locked_sectors() {
     [ -n "$d" ] || continue
     read_sectors "$d"
     echo "$d $RS_W $RS_D" >> "$AF_DIR/wsectors.new"
-    part=$(part_of_dev "$d")
-    [ -n "$part" ] || part=$d
+    # 只有真的增长才去解析分区名，省掉每分区每秒一次 awk
     if [ "$RS_W" -gt "$prevw" ] 2>/dev/null; then
+      part=$(part_of_dev "$d")
+      [ -n "$part" ] || part=$d
       bump_violation
       log_event "sector_growth" "$part|+$((RS_W - prevw))w" "kill"
       notify "$part 检测到真实写入 $((RS_W - prevw)) 扇区"
       hunt_kill "$part" "sector_growth"
     fi
     if [ "$RS_D" -gt "$prevd" ] 2>/dev/null; then
+      part=$(part_of_dev "$d")
+      [ -n "$part" ] || part=$d
       bump_violation
       log_event "discard_attempt" "$part|+$((RS_D - prevd))d" "kill"
       notify "$part 检测到 TRIM/擦除 $((RS_D - prevd)) 扇区"
@@ -390,6 +443,7 @@ write_status() {
   [ -n "${START_TS:-}" ] && up=$((now - START_TS))
   pid=$(cat "$PIDF" 2>/dev/null)
   viol=$(cat "$VIOLF" 2>/dev/null || echo 0)
+  case "$viol" in ''|*[!0-9]*) viol=0 ;; esac
 
   bat=true
   [ -f "$AF_DIR/always_on" ] && bat=false
@@ -400,15 +454,20 @@ write_status() {
   dl=0
   for d in $DISKS; do
     rr=""
-    read -r rr < "/sys/class/block/$d/ro" 2>/dev/null
+    { read -r rr < "/sys/class/block/$d/ro"; } 2>/dev/null
     [ "$rr" = "1" ] && dl=$((dl + 1))
   done
   lk=0; tot=0; plist=""
+  # dev_of 走 DMAP 缓存（纯 shell），避免每分区两次 fork（readlink + sed）
   for p in $PARTS; do
     tot=$((tot + 1))
-    d=$(dev_of "$p")
+    d=""
+    case "$DMAP " in
+      *" $p:"*) _x=${DMAP#*" $p:"}; d=${_x%% *} ;;
+      *) d=$(dev_of "$p") ;;
+    esac
     r=""
-    [ -n "$d" ] && read -r r < "/sys/class/block/$d/ro" 2>/dev/null
+    [ -n "$d" ] && { read -r r < "/sys/class/block/$d/ro"; } 2>/dev/null
     if [ "$r" = "1" ]; then
       lk=$((lk + 1))
       plist="$plist,\"$p\""
@@ -448,12 +507,13 @@ write_status() {
     echo "  \"guard\":{\"state\":\"$state\",\"pid\":${pid:-0},\"watchdog\":${wpid:-0},\"watchdog_alive\":$wstate,\"uptime\":$up,\"heartbeat\":$now},"
     echo "  \"device\":{\"model\":\"$model\",\"slot\":\"${slot#_}\",\"bootloader_locked\":$([ "$locked" = "1" ] && echo true || echo false),\"verified_boot\":\"$vbs\"},"
     echo "  \"lock\":{\"locked\":$lk,\"total\":$tot,\"watch\":$wl,\"disks\":$dl,\"partitions\":[$plist]},"
-  echo "  \"features\":{\"sentinel\":$sentinel,\"chattr\":$chat,\"disks\":$dsk,\"battery\":$bat},"
+    echo "  \"features\":{\"sentinel\":$sentinel,\"chattr\":$chat,\"disks\":$dsk,\"battery\":$bat},"
     echo "  \"sentinel\":{\"enabled\":$sentinel},"
     echo "  \"integrity\":{\"config_changed\":$CONFIG_CHANGED,\"tool_hijack\":$TOOL_HIJACK},"
     td=$(date +%Y%m%d)
     vd=$(cat "$AF_DIR/violations.day" 2>/dev/null)
     case "$vd" in "$td "*) vt=${vd#* } ;; *) vt=0 ;; esac
+    case "$vt" in ''|*[!0-9]*) vt=0 ;; esac
     echo "  \"violations\":{\"count\":$viol,\"today\":$vt},"
     echo "  \"events\":[$ev],"
     echo "  \"updated\":$now"
@@ -486,22 +546,33 @@ check_dynamic_exec() {
     pid=${d#/proc/}
     [ "$pid" = "$$" ] && continue
     [ "$pid" = "1" ] && continue
-    read -r cl < "$d/cmdline" 2>/dev/null
-    [ -n "$cl" ] || continue
-    case "$cl" in
-      *"base64 -d"*|*"xxd -r"*|*"eval "*|*"sh -c"*base64*|*"sh -c"*xxd*) ;;
+    # 先用 argv[0] 免费过滤，只有解释器/解码器才付一次 tr 的 fork
+    { read -r c0 < "$d/cmdline"; } 2>/dev/null
+    case "${c0##*/}" in
+      base64|xxd|sh|ash|mksh|bash|dash|busybox|su) ;;
       *) continue ;;
     esac
+    cl=$(cmdline_of "$pid")
+    [ -n "$cl" ] || continue
     case "$cl" in *antiformat*) continue ;; esac
+    # 单独 eval 太宽（任何 sh -c 'eval ...' 都会中），必须同时出现解码器
+    case "$cl" in
+      *"base64 -d"*|*"xxd -r"*|*"sh -c"*base64*|*"sh -c"*xxd*|*eval*base64*|*eval*xxd*) ;;
+      *) continue ;;
+    esac
     ppid=$(awk '{print $4}' "$d/stat" 2>/dev/null)
     pcomm=""
-    [ -n "$ppid" ] && read -r pcomm < "/proc/$ppid/comm" 2>/dev/null
+    [ -n "$ppid" ] && { read -r pcomm < "/proc/$ppid/comm"; } 2>/dev/null
     case "$pcomm" in
       sh|bash|ash|dash|mksh|busybox|su)
         bump_violation
-        log_event "dynamic_exec" "$cl|parent=$pcomm" "kill"
-        notify "检测到动态解码执行：$cl"
-        kill -9 "$pid" 2>/dev/null
+        if [ "$AF_DRY" = "1" ]; then
+          log_event "dynamic_exec" "$cl|parent=$pcomm|dry" "warn"
+        else
+          log_event "dynamic_exec" "$cl|parent=$pcomm" "kill"
+          notify "检测到动态解码执行：$cl"
+          kill -9 "$pid" 2>/dev/null
+        fi
         ;;
     esac
   done
@@ -509,8 +580,8 @@ check_dynamic_exec() {
 
 screen_on() {
   sb=""; sd=""
-  read -r sb < /sys/class/backlight/panel0-backlight/brightness 2>/dev/null
-  read -r sd < /sys/class/drm/card0-DSI-1/dpms 2>/dev/null
+  { read -r sb < /sys/class/backlight/panel0-backlight/brightness; } 2>/dev/null
+  { read -r sd < /sys/class/drm/card0-DSI-1/dpms; } 2>/dev/null
   if [ "$sd" = "Off" ]; then SCR_ON=0; return 1; fi
   if [ -n "$sb" ] && [ "$sb" = "0" ]; then SCR_ON=0; return 1; fi
   SCR_ON=1; return 0
@@ -570,10 +641,16 @@ guard_loop() {
   protect_module_dir
   lock_all
   sync 2>/dev/null
+  # 全部锁定失败时不能只写一行日志，否则界面显示"运行中"但实际没有保护
+  if [ "$TOTAL" -gt 0 ] && [ "$LOCKED" -eq 0 ]; then
+    log_event "tool_hijack" "lock_failed 0/$TOTAL" "warn"
+    notify "分区只读锁定全部失败，保护未生效，请检查 blockdev"
+  fi
   log_event "guard_start" "locked=$LOCKED/$TOTAL|skipped=$SKIPPED|watch=$(echo $WATCH | wc -w)|slot=$(getprop ro.boot.slot_suffix)" "none"
   write_status
   baseline_sectors
 
+  [ -f "$DEVMAP" ] || : > "$DEVMAP"
   hb=0
   while :; do
     if [ -f "$AF_DIR/stop" ]; then
@@ -585,7 +662,7 @@ guard_loop() {
 
     while read -r d p; do
       r=""
-      read -r r < "/sys/class/block/$d/ro" 2>/dev/null
+      { read -r r < "/sys/class/block/$d/ro"; } 2>/dev/null
       if [ "$r" != "1" ]; then
         $BLK --setro "/dev/block/by-name/$p" 2>/dev/null
         hunt_kill "$p" "ro_reverted"
@@ -600,8 +677,9 @@ guard_loop() {
     if [ "$SCR_ON" = "1" ] && [ "$hb" -gt 0 ] && [ $((hb % 16)) -eq 0 ]; then
       sweep_writers
     fi
-    if [ "$SCR_ON" = "1" ] && [ "$hb" -gt 0 ] && [ $((hb % 2)) -eq 0 ]; then
-      sentinel_scan
+    # 哨兵单次要跑数秒，同步执行会把整个心跳循环卡住（此前每 1s 触发一次）
+    if [ "$SCR_ON" = "1" ] && [ "$hb" -gt 0 ] && [ $((hb % 4)) -eq 0 ]; then
+      sentinel_scan </dev/null >/dev/null 2>&1 &
     fi
     if [ "$hb" -gt 0 ] && [ $((hb % 8)) -eq 0 ]; then
       protect_module_dir
@@ -695,12 +773,15 @@ case "$cmd" in
       kill -9 "$(cat "$WPIDF" 2>/dev/null)" 2>/dev/null
       rm -f "$WPIDF"
     fi
+    # 先让 watchdog2 彻底消失，再写 stop，避免它在 sleep 醒来后把 guard 又拉起来
+    sleep 1
     if [ -f "$PIDF" ]; then
       touch "$AF_DIR/stop"
       sleep 2
       kill -9 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null
       rm -f "$PIDF"
     fi
+    rm -f "$AF_DIR/stop"
     log_event "stop" "manual" "none"
     echo "守护与看护已停止（分区仍保持只读，需解除用 unlock）"
     write_status
@@ -722,7 +803,9 @@ case "$cmd" in
     cat "$STATUS"
     ;;
   events)
-    tail -n "${2:-20}" "$EVENTS"
+    n=${2:-20}
+    case "$n" in ''|*[!0-9]*) n=20 ;; esac
+    tail -n "$n" "$EVENTS"
     ;;
   partitions)
     load_parts
@@ -736,7 +819,7 @@ case "$cmd" in
       en=0
       case " $PARTS " in *" $p "*) en=1 ;; esac
       ro=""
-      read -r ro < "/sys/class/block/$d/ro" 2>/dev/null
+      { read -r ro < "/sys/class/block/$d/ro"; } 2>/dev/null
       sz=$(cat "/sys/class/block/$d/size" 2>/dev/null); sz=$(( ${sz:-0} * 512 ))
       [ $f -eq 1 ] || echo ","
       f=0
@@ -778,7 +861,6 @@ case "$cmd" in
       disks) if [ "$act" = "on" ]; then rm -f "$AF_DIR/no_disks"; else : > "$AF_DIR/no_disks"; fi ;;
       sentinel) if [ "$act" = "on" ]; then rm -f "$AF_DIR/sentinel.off"; else : > "$AF_DIR/sentinel.off"; fi ;;
       battery) if [ "$act" = "on" ]; then rm -f "$AF_DIR/always_on"; else : > "$AF_DIR/always_on"; fi ;;
-      sentinel) if [ "$act" = "on" ]; then rm -f "$AF_DIR/sentinel.off"; else : > "$AF_DIR/sentinel.off"; fi ;;
       *) echo "unknown feature"; exit 1 ;;
     esac
     echo "$feat=$act"
@@ -803,7 +885,8 @@ case "$cmd" in
     img=/data/local/tmp/af_test.img
     dd if=/dev/zero of=$img bs=1024 count=4096 >/dev/null 2>&1
     loop=$(losetup -f 2>/dev/null)
-    losetup "$loop" "$img" 2>/dev/null || { echo "losetup 失败"; exit 1; }
+    [ -n "$loop" ] || { echo "losetup 不可用（Android 无 loop 设备属正常）"; rm -f "$img"; exit 1; }
+    losetup "$loop" "$img" 2>/dev/null || { echo "losetup 失败"; rm -f "$img"; exit 1; }
     $BLK --setro "$loop"
     echo test | dd of="$loop" bs=512 count=1 conv=notrunc >/dev/null 2>&1
     rc=$?
