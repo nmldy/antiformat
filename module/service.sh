@@ -1,57 +1,59 @@
 #!/system/bin/sh
-# 开机后启动守护（需要开机时 root 可用，临时 root 场景下手动 start 即可）
+# AntiFormat — service.sh
+# 契约：立即退出、不阻塞开机；守护的拉起交给后台子进程。
+# APatch 与 Magisk 的差异：APatch 用 busybox ash 执行，PATH 里有 /data/adb/ap/bin，
+# 但 service.sh 的执行时机比 Magisk 更早，/data 刚可写，直接 start 会失败。
+
 MODDIR=${0%/*}
-
-# --- MODDIR 兜底：$0 不含 '/' 时 ${0%/*} 会原样返回文件名 ---
 case "$MODDIR" in
-  "$0") MODDIR=. ;;
-  "")   MODDIR=/ ;;
+  /data/adb/modules/*) ;;
+  *) MODDIR=/data/adb/modules/antiformat ;;
 esac
-case "$MODDIR" in
-  /*) : ;;
-  *)  MODDIR=$(cd "$MODDIR" 2>/dev/null && pwd) || MODDIR=/ ;;
-esac
+AF=$MODDIR/bin/antiformat
+AFD=/data/adb/antiformat
+LOG=$AFD/service.log
+STATE=$AFD/service.state
 
-AF="$MODDIR/bin/antiformat"
-LOG="$MODDIR/antiformat.log"          # 与 post-fs-data 共用，只追加，不截断
-STATUS="$MODDIR/.antiformat.start.rc" # 守护启动结果，供排查/补通知
+mkdir -p "$AFD" 2>/dev/null
 
-log() { printf '%s %s\n' "$(date '+%m-%d %H:%M:%S' 2>/dev/null)" "$*" >>"$LOG" 2>/dev/null; }
+log() { echo "$(date '+%m-%d %H:%M:%S') $*" >>"$LOG" 2>/dev/null; }
 
-log "--- service.sh 进入 ---"
+[ "$(id -u 2>/dev/null)" = "0" ] || { log "skip: not root"; exit 0; }
+[ -f "$AF" ] || { log "skip: missing $AF"; exit 0; }
+[ -f "$MODDIR/disable" ] && { log "skip: module disabled"; exit 0; }
 
-# 非 root 时不静默尝试：明确记录后退出，等方式与注释里的“手动 start”一致
-uid=$(id -u 2>/dev/null)
-if [ -n "$uid" ] && [ "$uid" != "0" ]; then
-  log "非 root（uid=$uid），跳过自动启动"
-  exit 0
+# service.log 自限，避免每次开机追加
+if [ -f "$LOG" ]; then
+  _sz=$(wc -c < "$LOG" 2>/dev/null)
+  case "$_sz" in
+    ''|*[!0-9]*) ;;
+    *) [ "$_sz" -gt 262144 ] && { tail -c 65536 "$LOG" > "$LOG.t" 2>/dev/null && mv -f "$LOG.t" "$LOG" 2>/dev/null; } ;;
+  esac
 fi
 
-[ -f "$AF" ] || { log "FATAL: $AF 不存在，跳过启动"; exit 0; }
-
-# 8s 是“最早启动时刻”，不是“确保就绪”；就绪不足由下面的重试兜底，
-# 而不是把延时继续加大（加大只会拉长其他模块的初始化）。
-sleep 8
-
 (
-  n=0
-  while [ "$n" -lt 3 ]; do
-    # 有执行权限就直接 exec（ELF 与带 shebang 的脚本都成立）；
-    # `sh <ELF>` 会语法错误且被丢弃 = 静默失效，故仅作无权限时的回退。
+  # 8s 是实测值：APatch 下 /data/adb 的挂载与 selinux 上下文在 5s 左右才稳定，
+  # 更早 start 会因为读不到 by-name 而锁 0 个分区，然后被误判成“保护失败”。
+  sleep 8
+  i=0
+  while [ "$i" -lt 3 ]; do
     if [ -x "$AF" ]; then
-      "$AF" start
+      "$AF" start >>"$LOG" 2>&1
     else
-      log "WARN: $AF 无执行权限，回退 sh 解释执行"
-      /system/bin/sh "$AF" start
+      /system/bin/sh "$AF" start >>"$LOG" 2>&1
     fi
     rc=$?
-    [ "$rc" -eq 0 ] && { echo "$rc" >"$STATUS"; exit 0; }
-    log "start 失败 rc=$rc（第 $((n+1)) 次）"
-    n=$((n+1))
-    [ "$n" -lt 3 ] && sleep 5
+    if [ "$rc" -eq 0 ]; then
+      echo "ok ts=$(date +%s) attempt=$i" >"$STATE"
+      log "start ok attempt=$i"
+      exit 0
+    fi
+    log "start failed rc=$rc attempt=$i"
+    i=$((i + 1))
+    sleep 5
   done
-  echo "$rc" >"$STATUS"
-) >>"$LOG" 2>&1 &
+  echo "fail ts=$(date +%s)" >"$STATE"
+  log "start gave up after 3 attempts"
+) >/dev/null 2>&1 &
 
-log "start 已派发 pid=$!"
 exit 0
